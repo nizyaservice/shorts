@@ -1,0 +1,183 @@
+from datetime import UTC, datetime
+from typing import ClassVar
+from uuid import uuid4
+
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+def now():
+    return datetime.now(UTC)
+
+
+def new_id():
+    return uuid4().hex
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class UserProfile(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    active_project_id: Mapped[str | None] = mapped_column(String(32))
+
+
+class BrandProfile(Base):
+    __tablename__ = "brand_profiles"
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), default="Nizya Studio")
+    logos: Mapped[list] = mapped_column(JSON, default=list)
+    palette: Mapped[list] = mapped_column(JSON, default=list)
+    visual_style: Mapped[str] = mapped_column(Text, default="")
+    product: Mapped[str] = mapped_column(
+        Text, default="VPN-бренд; подробности ожидаются от владельца."
+    )
+    advertising_claims: Mapped[list] = mapped_column(JSON, default=list)
+    creative_rules: Mapped[list] = mapped_column(JSON, default=list)
+    previous_videos: Mapped[list] = mapped_column(JSON, default=list)
+
+
+class Character(Base):
+    __tablename__ = "characters"
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    appearance: Mapped[str] = mapped_column(Text)
+    personality: Mapped[str] = mapped_column(Text, default="")
+    speech_style: Mapped[str] = mapped_column(Text, default="")
+    emotions: Mapped[list] = mapped_column(JSON, default=list)
+    behavior_rules: Mapped[list] = mapped_column(JSON, default=list)
+    voice_id: Mapped[str | None] = mapped_column(String(200))
+    voice_settings: Mapped[dict] = mapped_column(JSON, default=dict)
+    image_instructions: Mapped[str] = mapped_column(Text, default="")
+    appearance_constraints: Mapped[str] = mapped_column(
+        Text, default="Не менять каноническую внешность."
+    )
+
+
+class CharacterReference(Base):
+    __tablename__ = "character_references"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    character_id: Mapped[str] = mapped_column(String(50))
+    storage_key: Mapped[str] = mapped_column(String(500), unique=True)
+    approved: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Project(Base):
+    __tablename__ = "projects"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    idea: Mapped[str] = mapped_column(Text, default="")
+    stage: Mapped[str] = mapped_column(String(30), default="idea")
+    paused: Mapped[bool] = mapped_column(Boolean, default=False)
+    concept_version: Mapped[int] = mapped_column(Integer, default=0)
+    storyboard_version: Mapped[int] = mapped_column(Integer, default=0)
+    row_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    __mapper_args__: ClassVar[dict] = {"version_id_col": row_version}
+
+
+class ConceptVersion(Base):
+    __tablename__ = "concept_versions"
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    content: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Storyboard(Base):
+    __tablename__ = "storyboards"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    concept_version: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    __table_args__ = (UniqueConstraint("project_id", "version"),)
+
+
+class Scene(Base):
+    __tablename__ = "scenes"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    number: Mapped[int] = mapped_column(Integer)
+    __table_args__ = (UniqueConstraint("project_id", "number"),)
+
+
+class SceneVersion(Base):
+    __tablename__ = "scene_versions"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    scene_id: Mapped[str] = mapped_column(ForeignKey("scenes.id"), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    content: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    __table_args__ = (UniqueConstraint("scene_id", "version"),)
+
+
+class StoryboardScene(Base):
+    __tablename__ = "storyboard_scenes"
+    storyboard_id: Mapped[str] = mapped_column(
+        ForeignKey("storyboards.id"), primary_key=True
+    )
+    number: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scene_version_id: Mapped[str] = mapped_column(ForeignKey("scene_versions.id"))
+
+
+class Dialogue(Base):
+    __tablename__ = "dialogues"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    scene_version_id: Mapped[str] = mapped_column(
+        ForeignKey("scene_versions.id"), index=True
+    )
+    number: Mapped[int] = mapped_column(Integer)
+    character_id: Mapped[str] = mapped_column(String(50))
+    text: Mapped[str] = mapped_column(Text)
+    delivery: Mapped[str] = mapped_column(Text)
+    __table_args__ = (UniqueConstraint("scene_version_id", "number"),)
+
+
+class Approval(Base):
+    __tablename__ = "approvals"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    stage: Mapped[str] = mapped_column(String(30))
+    version: Mapped[int] = mapped_column(Integer)
+    approved_by: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    __table_args__ = (UniqueConstraint("project_id", "stage", "version"),)
+
+
+class Revision(Base):
+    __tablename__ = "revisions"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    storyboard_version: Mapped[int] = mapped_column(Integer)
+    scene_number: Mapped[int] = mapped_column(Integer)
+    previous_scene_version: Mapped[int] = mapped_column(Integer)
+    new_scene_version: Mapped[int] = mapped_column(Integer)
+    instruction: Mapped[str] = mapped_column(Text)
+    invalidated: Mapped[list] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class UserMessage(Base):
+    __tablename__ = "user_messages"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger)
+    text: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)

@@ -1,0 +1,37 @@
+services:
+  migrate:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - studio-data:/studio/data
+    command: ["alembic", "upgrade", "head"]
+  api:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - studio-data:/studio/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+  bot:
+    build: .
+    profiles: [telegram]
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - studio-data:/studio/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: ["python", "-m", "app.bot.main"]
+    restart: unless-stopped
+volumes:
+  studio-data:

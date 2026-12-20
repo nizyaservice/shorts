@@ -1,0 +1,405 @@
+import asyncio
+import json
+from io import BytesIO
+
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.filters import Command, CommandObject
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+from aiogram.types.input_file import BufferedInputFile
+
+from app.config.logging import configure_events
+from app.config.logging import event as log_event
+from app.config.settings import Settings
+from app.models.schemas import ChatResult, ProjectView, StoryboardView
+from app.security.auth import telegram_allowed
+from app.services.bootstrap import make_studio
+from app.services.library import Library
+from app.storage.local import MAX_REFERENCE_BYTES, LocalStorage
+from app.workflow.engine import WorkflowError
+
+HELP = """Nizya Studio — режиссёрский чат.
+/new Название — создать проект
+/projects — список и выбор проекта
+/status — текущий этап и действия
+/concept — концепция
+/storyboard [версия] — сценарий
+/scene НОМЕР [версия сценария] — детали сцены
+/history — история версий и правок
+/stop, /resume — пауза и возобновление
+/library — паспорта персонажей
+Отправьте идею обычным текстом. После согласования концепции выберите «Следующий этап». Правки: «Переделай третью сцену. Низя удивлена».
+Референс: отправьте фото или файл с подписью /reference nizya или /reference mozhna; подтвердите добавление кнопкой.
+"""
+
+
+class AccessMiddleware(BaseMiddleware):
+    def __init__(self, settings):
+        self.settings = settings
+
+    async def __call__(self, handler, event, data):
+        message = event.message if isinstance(event, CallbackQuery) else event
+        user = event.from_user
+        if not message or not telegram_allowed(
+            self.settings, user.id if user else None, message.chat.type
+        ):
+            if isinstance(event, CallbackQuery):
+                await event.answer("Доступ запрещён", show_alert=True)
+            elif isinstance(event, Message) and event.chat.type == "private":
+                await event.answer("Доступ запрещён")
+            log_event("telegram_access_denied")
+            return None
+        try:
+            result = await handler(event, data)
+            log_event("telegram_update_processed", update_type=type(event).__name__)
+            return result
+        except WorkflowError as exc:
+            log_event("telegram_workflow_rejected", error_type=type(exc).__name__)
+            if isinstance(event, CallbackQuery):
+                await message.answer(str(exc))
+            else:
+                await event.answer(str(exc))
+
+
+def button(text, data):
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+def markup(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[list(row) for row in rows])
+
+
+def project_keyboard(project: ProjectView):
+    pid = project.id
+    if project.paused:
+        return markup([button("Возобновить", f"resume:{pid}")])
+    rows = []
+    if project.stage == "concept_review":
+        rows.append(
+            [
+                button("Утвердить", f"ac:{pid}:{project.concept_version}"),
+                button("Переделать", f"edit:{pid}"),
+            ]
+        )
+    elif project.stage == "script_pending":
+        rows.append([button("Следующий этап", f"next:{pid}:{project.row_version}")])
+    elif project.stage == "script_review":
+        rows.append(
+            [
+                button("Утвердить", f"as:{pid}:{project.storyboard_version}"),
+                button("Переделать", f"edit:{pid}"),
+            ]
+        )
+    rows.append([button("Остановить генерацию", f"stop:{pid}")])
+    return markup(*rows)
+
+
+def project_text(project):
+    return f"{project.title}\nID: {project.id}\nЭтап: {project.stage}\nПауза: {'да' if project.paused else 'нет'}\nКонцепция v{project.concept_version}, сценарий v{project.storyboard_version}"
+
+
+async def send_json(message, title, payload):
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode()
+    await message.answer_document(BufferedInputFile(encoded, filename=title + ".json"))
+
+
+async def send_text(message, text, keyboard=None):
+    while len(text) > 3500:
+        split = text.rfind("\n", 0, 3500)
+        split = split if split > 0 else 3500
+        await message.answer(text[:split])
+        text = text[split:].lstrip("\n")
+    await message.answer(text or "—", reply_markup=keyboard)
+
+
+async def send_storyboard(message, storyboard: StoryboardView):
+    lines = [
+        f"Сценарий v{storyboard.version} · {storyboard.duration_seconds} сек. · {'утверждён' if storyboard.approved else 'на согласовании'}"
+    ]
+    for scene in storyboard.scenes:
+        lines.append(
+            f"\n{scene.number}. {scene.duration_seconds} сек. (v{scene.version})\n{scene.action}\n{scene.camera}"
+        )
+        lines.extend(f"{line.character_id}: {line.text}" for line in scene.dialogues)
+    await send_text(message, "\n".join(lines))
+    await send_json(
+        message, f"storyboard-v{storyboard.version}", storyboard.model_dump()
+    )
+
+
+async def send_result(message, result: ChatResult):
+    if result.concept:
+        concept = result.concept
+        await send_text(
+            message,
+            f"Концепция v{result.project.concept_version}\n{concept.title}\nХук: {concept.hook}\nСюжет: {concept.plot}\nДлительность: {concept.duration_seconds} сек.\nПерсонажи: {', '.join(concept.characters)}\nБренд: {concept.brand_integration}",
+        )
+    if result.storyboard:
+        await send_storyboard(message, result.storyboard)
+    await send_text(message, result.message, project_keyboard(result.project))
+
+
+def make_router(settings, studio, library):
+    router = Router()
+    router.message.outer_middleware(AccessMiddleware(settings))
+    router.callback_query.outer_middleware(AccessMiddleware(settings))
+
+    @router.message(Command("start", "help"))
+    async def help_command(message: Message):
+        await message.answer(HELP)
+
+    @router.message(Command("new"))
+    async def new(message: Message, command: CommandObject):
+        if not command.args:
+            await message.answer("Используйте /new Название проекта")
+            return
+        project = await asyncio.to_thread(
+            studio.create_project, message.from_user.id, command.args
+        )
+        await message.answer(
+            f"Проект «{project.title}» создан. Отправьте идею обычным текстом."
+        )
+
+    @router.message(Command("projects"))
+    async def projects(message: Message):
+        items = await asyncio.to_thread(studio.list_projects, message.from_user.id)
+        if not items:
+            await message.answer("Проектов пока нет. Используйте /new Название.")
+            return
+        for offset in range(0, len(items), 20):
+            await message.answer(
+                "Выберите проект",
+                reply_markup=markup(
+                    *[
+                        [button(f"{p.title[:40]} · {p.stage}", f"select:{p.id}")]
+                        for p in items[offset : offset + 20]
+                    ]
+                ),
+            )
+
+    @router.message(Command("status"))
+    async def status(message: Message):
+        project = await asyncio.to_thread(
+            studio.get_project_status, message.from_user.id
+        )
+        await message.answer(
+            project_text(project), reply_markup=project_keyboard(project)
+        )
+
+    @router.message(Command("stop", "resume"))
+    async def pause(message: Message, command: CommandObject):
+        project = await asyncio.to_thread(
+            studio.pause, message.from_user.id, None, command.command == "stop"
+        )
+        await message.answer(
+            project_text(project), reply_markup=project_keyboard(project)
+        )
+
+    @router.message(Command("concept"))
+    async def concept(message: Message):
+        project = await asyncio.to_thread(
+            studio.get_project_status, message.from_user.id
+        )
+        result = await asyncio.to_thread(
+            studio.get_concept, message.from_user.id, project.id
+        )
+        await send_result(
+            message,
+            ChatResult(message="Текущая концепция", project=project, concept=result),
+        )
+
+    @router.message(Command("storyboard", "scene"))
+    async def storyboard(message: Message, command: CommandObject):
+        try:
+            args = [int(value) for value in (command.args or "").split()]
+            if (
+                command.command == "scene"
+                and len(args) not in {1, 2}
+                or command.command == "storyboard"
+                and len(args) > 1
+            ):
+                raise ValueError
+        except ValueError:
+            await message.answer("/storyboard [версия] или /scene НОМЕР [версия]")
+            return
+        project = await asyncio.to_thread(
+            studio.get_project_status, message.from_user.id
+        )
+        version = (
+            args[-1]
+            if (command.command == "storyboard" and args) or len(args) == 2
+            else None
+        )
+        board = await asyncio.to_thread(
+            studio.get_storyboard, message.from_user.id, project.id, version
+        )
+        if command.command == "storyboard":
+            await send_storyboard(message, board)
+            if board.version == project.storyboard_version:
+                await message.answer("Действия", reply_markup=project_keyboard(project))
+        else:
+            scene = next(
+                (scene for scene in board.scenes if scene.number == args[0]), None
+            )
+            if scene is None:
+                raise WorkflowError("Сцена не найдена.")
+            await send_text(
+                message, json.dumps(scene.model_dump(), ensure_ascii=False, indent=2)
+            )
+            if (
+                board.version == project.storyboard_version
+                and scene.version > 1
+                and not project.paused
+            ):
+                await message.answer(
+                    "Варианты сцены",
+                    reply_markup=markup(
+                        [
+                            button(
+                                "Предыдущая версия",
+                                f"prev:{project.id}:{scene.number}:{project.row_version}",
+                            )
+                        ]
+                    ),
+                )
+
+    @router.message(Command("history"))
+    async def history(message: Message):
+        result = await asyncio.to_thread(studio.history, message.from_user.id)
+        await send_json(message, "history", result)
+        await message.answer(
+            "Сравнить сценарии: /storyboard 1, /storyboard 2. Сравнить сцены: /scene 3 1, /scene 3 2."
+        )
+
+    @router.message(Command("library"))
+    async def show_library(message: Message):
+        await send_json(
+            message,
+            "library",
+            await asyncio.to_thread(library.get, message.from_user.id),
+        )
+
+    @router.message(F.photo | F.document)
+    async def reference(message: Message, bot: Bot):
+        caption = (message.caption or "").split()
+        if (
+            len(caption) != 2
+            or caption[0] != "/reference"
+            or caption[1] not in {"nizya", "mozhna"}
+        ):
+            await message.answer(
+                "Отправьте изображение с подписью /reference nizya или /reference mozhna"
+            )
+            return
+        file = message.document or message.photo[-1]
+        if file.file_size is None or file.file_size > MAX_REFERENCE_BYTES:
+            raise WorkflowError("Файл должен быть не более 10 МБ.")
+        target = BytesIO()
+        await bot.download(file.file_id, destination=target)
+        ref = await asyncio.to_thread(
+            library.upload_reference,
+            message.from_user.id,
+            caption[1],
+            target.getvalue(),
+        )
+        await message.answer(
+            "Референс загружен. Подтвердите его добавление в постоянную библиотеку.",
+            reply_markup=markup([button("Утвердить референс", f"ref:{ref}")]),
+        )
+
+    @router.callback_query(F.data)
+    async def callbacks(query: CallbackQuery):
+        await query.answer()
+        if not isinstance(query.message, Message):
+            return
+        message = query.message
+        parts = query.data.split(":")
+        action, owner = parts[0], query.from_user.id
+        if len(parts) < 2:
+            return
+        pid = parts[1]
+        try:
+            if action == "select" and len(parts) == 2:
+                project = await asyncio.to_thread(studio.select_project, owner, pid)
+                await message.answer(
+                    project_text(project), reply_markup=project_keyboard(project)
+                )
+            elif action in {"ac", "as"} and len(parts) == 3:
+                result = await asyncio.to_thread(
+                    studio.approve_stage,
+                    owner,
+                    pid,
+                    "concept" if action == "ac" else "script",
+                    int(parts[2]),
+                )
+                await send_result(message, result)
+            elif action == "next" and len(parts) == 3:
+                await message.answer("Создаю сценарий…")
+                await send_result(
+                    message,
+                    await asyncio.to_thread(
+                        studio.generate_storyboard, owner, pid, int(parts[2])
+                    ),
+                )
+            elif action in {"stop", "resume"} and len(parts) == 2:
+                project = await asyncio.to_thread(
+                    studio.pause, owner, pid, action == "stop"
+                )
+                await message.answer(
+                    project_text(project), reply_markup=project_keyboard(project)
+                )
+            elif action == "edit" and len(parts) == 2:
+                project = await asyncio.to_thread(studio.select_project, owner, pid)
+                await message.answer(
+                    f"Проект «{project.title}» активен. Напишите правку, для сценария укажите номер сцены."
+                )
+            elif action == "prev" and len(parts) == 4:
+                result = await asyncio.to_thread(
+                    studio.restore_scene, owner, pid, int(parts[2]), None, int(parts[3])
+                )
+                await send_result(message, result)
+            elif action == "ref" and len(parts) == 2:
+                await asyncio.to_thread(library.approve_reference, owner, pid)
+                await message.answer("Референс утверждён в библиотеке.")
+        except ValueError:
+            await message.answer("Некорректная кнопка. Используйте /status.")
+
+    @router.message(F.text.startswith("/"))
+    async def unknown_command(message: Message):
+        await message.answer("Неизвестная команда. /help")
+
+    @router.message(F.text)
+    async def chat(message: Message):
+        await message.answer("Обрабатываю запрос…")
+        result = await asyncio.to_thread(
+            studio.chat, message.from_user.id, None, message.text
+        )
+        await send_result(message, result)
+
+    return router
+
+
+async def run():
+    configure_events()
+    settings = Settings()
+    if (
+        not settings.telegram_bot_token.get_secret_value()
+        or not settings.telegram_allowed_user_ids
+    ):
+        raise SystemExit(
+            "Укажите TELEGRAM_BOT_TOKEN и TELEGRAM_ALLOWED_USER_IDS в окружении"
+        )
+    studio = make_studio(settings)
+    library = Library(studio.sessions, LocalStorage(settings.data_dir))
+    bot = Bot(token=settings.telegram_bot_token.get_secret_value())
+    dispatcher = Dispatcher()
+    dispatcher.include_router(make_router(settings, studio, library))
+    await dispatcher.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(run())

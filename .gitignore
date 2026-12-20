@@ -1,0 +1,16 @@
+.venv/
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+data/
+*.sqlite*
+*.db
+assets/characters/*/*
+!assets/characters/*/README.md
+assets/brand/*
+!assets/brand/README.md
