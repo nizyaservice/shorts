@@ -1,5 +1,6 @@
 import re
 
+from app.models.render import MixChange, RenderRequest
 from app.models.schemas import Concept, Intent, Line, SceneContent, Script
 
 ORDINALS = {
@@ -162,6 +163,41 @@ class MockProvider:
             action = "next"
         elif lower in {"статус", "status"}:
             action = "status"
+        elif context["project"]["stage"] in {
+            "video_approved",
+            "render_review",
+            "final_approved",
+        } and (
+            "финальн" in lower
+            or "рендер" in lower
+            or any(word in lower for word in ("музык", "субтитр", "логотип", "микс"))
+            or ("громче" in lower or "тише" in lower)
+            and any(word in lower for word in ("голос", "эффект"))
+        ):
+            match = re.search(r"(?:верси\w*|вариант\w*|v)\s*(\d+)", lower)
+            version = int(match.group(1)) if match else None
+            if "верни" in lower or "восстанови" in lower:
+                action = "restore_render"
+            elif any(word in lower for word in ("утверд", "утверж", "одобр")):
+                action = "approve_render"
+            elif any(word in lower for word in ("покажи", "список", "версии")):
+                action = "renders"
+            elif any(
+                word in lower
+                for word in (
+                    "тише",
+                    "громче",
+                    "без ",
+                    "убери",
+                    "добавь",
+                    "отключи",
+                    "включи",
+                    "обреж",
+                )
+            ):
+                action = "revise_render"
+            else:
+                action = "render_video"
         elif "кадр" in lower and context["project"]["stage"] not in {
             "idea",
             "concept_review",
@@ -229,3 +265,37 @@ class MockProvider:
             version=version,
             reply="Укажите номер сцены и желаемую правку или воспользуйтесь кнопками согласования.",
         )
+
+    def adjust_mix(self, text: str, options: RenderRequest, context: dict) -> MixChange:
+        lower = text.lower()
+        values = {key: None for key in MixChange.model_fields if key != "reply"}
+        values["reply"] = (
+            "Укажите изменение громкости музыки, эффектов или голоса, включение субтитров/логотипа."
+        )
+        match = re.search(r"на\s+(\d+(?:[.,]\d+)?)\s*(?:дб|db)", lower)
+        amount = float(match.group(1).replace(",", ".")) if match else 4
+        if "тише" in lower or "громче" in lower:
+            delta = -amount if "тише" in lower else amount
+            for word, field, maximum in (
+                ("музык", "music_gain_db", 6),
+                ("эффект", "effects_gain_db", 12),
+                ("голос", "voice_gain_db", 12),
+            ):
+                if word in lower:
+                    values[field] = max(
+                        -60, min(maximum, getattr(options, field) + delta)
+                    )
+        for word, field in (
+            ("музык", "music_enabled"),
+            ("субтитр", "burn_subtitles"),
+            ("логотип", "logo_enabled"),
+            ("эффект", "auto_effects"),
+        ):
+            if word in lower:
+                if any(command in lower for command in ("без ", "убери", "отключи")):
+                    values[field] = False
+                elif any(command in lower for command in ("добавь", "включи")):
+                    values[field] = True
+        if "обреж" in lower:
+            values["fit"] = "crop"
+        return MixChange(**values)

@@ -14,6 +14,7 @@ from aiogram.types.input_file import BufferedInputFile
 from pydantic import ValidationError
 
 from app.bot.production import send_media, send_production
+from app.bot.renders import send_inputs, send_render, send_render_file, send_render_list
 from app.config.logging import configure_events
 from app.config.logging import event as log_event
 from app.config.settings import Settings
@@ -25,6 +26,7 @@ from app.models.media import (
     VideoRequest,
     VoiceRequest,
 )
+from app.models.render import RenderChatResult, RenderRequest
 from app.models.schemas import ChatResult, ProjectView, StoryboardView
 from app.security.auth import telegram_allowed
 from app.services.bootstrap import make_studio
@@ -56,6 +58,10 @@ HELP = """Nizya Studio — режиссёрский чат.
 /jobs — постоянная очередь
 /job_reconcile ID [ПРОВЕРЕНО] — проверить неоднозначный запрос
 /costs — общий бюджет
+/render [JSON] — подготовить финальный монтаж
+/renders — история финального монтажа и скачивание пакета
+/montage_media — музыка, эффекты и логотипы проекта
+Загрузите файл с подписью /music Название, /sfx Название или /logo Название.
 Отправьте идею обычным текстом. После согласования концепции выберите «Следующий этап». Правки: «Переделай третью сцену. Низя удивлена».
 Референс: отправьте фото или файл с подписью /reference nizya или /reference mozhna; подтвердите добавление кнопкой.
 """
@@ -127,10 +133,14 @@ def project_keyboard(project: ProjectView):
         "animatic_approved",
         "video_review",
         "video_approved",
+        "render_review",
+        "final_approved",
     }:
         rows.append([button("Ключевые кадры", f"frames:{pid}")])
         if project.stage not in {"script_approved", "keyframes_review"}:
             rows.append([button("Озвучка и видео", f"production:{pid}")])
+        if project.stage in {"video_approved", "render_review", "final_approved"}:
+            rows.append([button("Финальный монтаж", f"renders:{pid}")])
     rows.append([button("Остановить генерацию", f"stop:{pid}")])
     return markup(*rows)
 
@@ -203,7 +213,13 @@ async def send_jobs(message, jobs, *, allow_batch=False):
         elif job.status == "unknown" and job.provider == "kling":
             rows.append([button("Проверить Kling", f"jreconcile:{job.id}")])
         elif job.version_id:
-            prefix = "fshow" if job.operation in {"generate", "edit"} else "mshow"
+            prefix = (
+                "fshow"
+                if job.operation in {"generate", "edit"}
+                else "rshow"
+                if job.operation == "render"
+                else "mshow"
+            )
             rows.append([button("Посмотреть результат", f"{prefix}:{job.version_id}")])
         await message.answer(label, reply_markup=markup(*rows) if rows else None)
 
@@ -315,6 +331,10 @@ async def send_result(message, result: ChatResult, frames_service=None):
             await send_jobs(message, result.jobs, allow_batch=True)
         if result.media:
             await send_production(message, result.media)
+    if isinstance(result, RenderChatResult):
+        if result.jobs:
+            await send_jobs(message, result.jobs)
+        await send_render_list(message, result.project.id, result.renders)
     await send_text(message, result.message, project_keyboard(result.project))
 
 
@@ -626,8 +646,72 @@ def make_router(settings, studio, library):
         )
         await message.answer("Голос персонажа утверждён в постоянной библиотеке.")
 
-    @router.message(F.photo | F.document)
+    @router.message(Command("render"))
+    async def render_command(message: Message, command: CommandObject):
+        owner = message.from_user.id
+        request = None
+        if command.args:
+            try:
+                current = await asyncio.to_thread(studio.renders.options, owner)
+                update = json.loads(command.args)
+                if not isinstance(update, dict):
+                    raise TypeError
+                request = RenderRequest.model_validate(
+                    {**current.model_dump(), **update}
+                )
+            except (TypeError, ValueError, ValidationError):
+                await message.answer(
+                    'Укажите параметры JSON, например /render {"music_gain_db":-28,"burn_subtitles":true}'
+                )
+                return
+        job = await asyncio.to_thread(studio.renders.prepare, owner, None, request)
+        await send_render(message, studio, owner, job.id, preview=False)
+
+    @router.message(Command("renders"))
+    async def renders_command(message: Message):
+        owner = message.from_user.id
+        project = await asyncio.to_thread(studio.get_project_status, owner)
+        await send_render_list(
+            message,
+            project.id,
+            await asyncio.to_thread(studio.renders.list, owner, project.id),
+        )
+
+    @router.message(Command("montage_media"))
+    async def montage_media_command(message: Message):
+        await send_inputs(message, studio, message.from_user.id)
+
+    @router.message(F.photo | F.document | F.audio)
     async def reference(message: Message, bot: Bot):
+        raw_caption = (message.caption or "").split(maxsplit=1)
+        if raw_caption and raw_caption[0] in {"/music", "/sfx", "/logo"}:
+            owner = message.from_user.id
+            project = await asyncio.to_thread(studio.get_project_status, owner)
+            kind = raw_caption[0][1:]
+            name = raw_caption[1] if len(raw_caption) > 1 else kind
+            file = (
+                message.document
+                or message.audio
+                or (message.photo[-1] if message.photo else None)
+            )
+            if not file or file.file_size is None or file.file_size > 20 * 1024 * 1024:
+                raise WorkflowError(
+                    "Telegram: файл должен быть не более 20 МБ. Для больших файлов используйте CLI/API."
+                )
+            target = BytesIO()
+            await bot.download(file.file_id, destination=target)
+            item = await asyncio.to_thread(
+                studio.project_media.upload,
+                owner,
+                project.id,
+                kind,
+                name,
+                target.getvalue(),
+            )
+            await message.answer(
+                f"Исходник добавлен: {item.name} ({item.kind}). ID: {item.id}"
+            )
+            return
         caption = (message.caption or "").split()
         if (
             len(caption) != 2
@@ -638,8 +722,12 @@ def make_router(settings, studio, library):
                 "Отправьте изображение с подписью /reference nizya или /reference mozhna"
             )
             return
-        file = message.document or message.photo[-1]
-        if file.file_size is None or file.file_size > MAX_REFERENCE_BYTES:
+        file = message.document or (message.photo[-1] if message.photo else None)
+        if (
+            file is None
+            or file.file_size is None
+            or file.file_size > MAX_REFERENCE_BYTES
+        ):
             raise WorkflowError("Файл должен быть не более 10 МБ.")
         target = BytesIO()
         await bot.download(file.file_id, destination=target)
@@ -736,6 +824,29 @@ def make_router(settings, studio, library):
                         FrameRequest(slot="end"),
                     ),
                 )
+            elif action == "renders" and len(parts) == 2:
+                await send_render_list(
+                    message,
+                    pid,
+                    await asyncio.to_thread(studio.renders.list, owner, pid),
+                )
+            elif action == "rinputs" and len(parts) == 2:
+                await send_inputs(message, studio, owner, pid)
+            elif action == "render" and len(parts) == 2:
+                job = await asyncio.to_thread(studio.renders.prepare, owner, pid)
+                await send_render(message, studio, owner, job.id, preview=False)
+            elif action == "rshow" and len(parts) == 2:
+                await send_render(message, studio, owner, pid)
+            elif action == "rrestore" and len(parts) == 2:
+                render = await asyncio.to_thread(studio.renders.restore, owner, pid)
+                await message.answer("Предыдущий финальный монтаж восстановлен.")
+                await send_render(message, studio, owner, render.id, preview=False)
+            elif action == "rapprove" and len(parts) == 2:
+                render = await asyncio.to_thread(studio.renders.approve, owner, pid)
+                await message.answer("Финальный ролик утверждён.")
+                await send_render(message, studio, owner, render.id, preview=False)
+            elif action == "rfile" and len(parts) == 3:
+                await send_render_file(message, studio, owner, pid, parts[2])
             elif action == "production" and len(parts) == 2:
                 await send_production(
                     message,

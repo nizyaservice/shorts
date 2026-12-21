@@ -52,6 +52,11 @@ class Settings(BaseSettings):
     worker_max_mock_attempts: int = Field(default=2, ge=1, le=3)
     media_timeout_seconds: int = Field(default=240, ge=10, le=600)
 
+    final_render_crf: int = Field(default=19, ge=16, le=30)
+    final_render_maxrate_kbps: int = Field(default=5000, ge=1000, le=15000)
+    final_render_threads: int = Field(default=2, ge=1, le=4)
+    final_render_timeout_seconds: int = Field(default=600, ge=30, le=1800)
+
     @model_validator(mode="after")
     def validate_provider(self):
         if self.agent_mode == "openai" and not (

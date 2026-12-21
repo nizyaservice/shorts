@@ -25,6 +25,7 @@ from app.models.media import (
     ProductionChatResult,
     VideoRequest,
 )
+from app.models.render import RenderChatResult, RenderRequest
 from app.models.schemas import (
     ChatResult,
     Concept,
@@ -627,7 +628,7 @@ class Studio:
 
     def chat(
         self, owner: int, project_id: str | None, text: str
-    ) -> ChatResult | FrameChatResult | ProductionChatResult:
+    ) -> ChatResult | FrameChatResult | ProductionChatResult | RenderChatResult:
         text = checked_text(text)
         snapshot, context = self._snapshot(owner, project_id)
         args = (owner, snapshot.id)
@@ -779,6 +780,74 @@ class Studio:
                 jobs=jobs,
                 media=self.production.status(*args) if not jobs else None,
             )
+        if intent.action in {
+            "renders",
+            "render_video",
+            "revise_render",
+            "approve_render",
+            "restore_render",
+        }:
+            if intent.action == "renders":
+                return RenderChatResult(
+                    message="Версии финального монтажа",
+                    project=snapshot,
+                    renders=self.renders.list(*args),
+                )
+            if intent.action == "restore_render":
+                result = self.renders.restore(*args, intent.version, expected=expected)
+                return RenderChatResult(
+                    message="Предыдущий вариант монтажа восстановлен.",
+                    project=self.get_project_status(*args),
+                    renders=[result],
+                )
+            if intent.action == "approve_render":
+                if intent.version is None:
+                    return RenderChatResult(
+                        message="Выберите точную версию финального монтажа для согласования.",
+                        project=snapshot,
+                        renders=self.renders.list(*args),
+                    )
+                target = next(
+                    (
+                        item
+                        for item in self.renders.list(*args)
+                        if item.version == intent.version
+                    ),
+                    None,
+                )
+                if not target:
+                    return ChatResult(
+                        message="Укажите точную версию готового монтажа.",
+                        project=snapshot,
+                    )
+                result = self.renders.approve(owner, target.id, expected=expected)
+                return RenderChatResult(
+                    message="Финальный монтаж утверждён.",
+                    project=self.get_project_status(*args),
+                    renders=[result],
+                )
+            request = None
+            if intent.action == "revise_render":
+                options = self.renders.options(*args)
+                change = self.agent.adjust_mix(
+                    intent.instruction or text, options, context
+                )
+                updates = change.model_dump(exclude={"reply"}, exclude_none=True)
+                if not updates:
+                    return ChatResult(
+                        message=change.reply or "Уточните правку финального монтажа.",
+                        project=snapshot,
+                    )
+                request = RenderRequest.model_validate(
+                    {**options.model_dump(), **updates}
+                )
+            job = self.renders.prepare(*args, request, expected=expected)
+            return RenderChatResult(
+                message="Подготовлен запрос финального монтажа. Подтвердите запуск.",
+                project=self.get_project_status(*args),
+                jobs=[job],
+                renders=[self.renders.get(owner, job.id)],
+            )
         if intent.action == "approve":
             if snapshot.stage == Stage.CONCEPT_REVIEW:
                 return self.approve_stage(
@@ -796,8 +865,24 @@ class Studio:
                     expected=expected,
                     message=text,
                 )
+            if snapshot.stage in {Stage.RENDER_REVIEW, Stage.FINAL_APPROVED}:
+                return RenderChatResult(
+                    message="Выберите точную версию финального монтажа для согласования.",
+                    project=snapshot,
+                    renders=self.renders.list(*args),
+                )
             raise WorkflowError("На текущем этапе нет материала для согласования.")
         if intent.action == "next":
+            if snapshot.stage in {
+                Stage.VIDEO_APPROVED,
+                Stage.RENDER_REVIEW,
+                Stage.FINAL_APPROVED,
+            }:
+                return RenderChatResult(
+                    message="Финальный монтаж и монтажный пакет",
+                    project=snapshot,
+                    renders=self.renders.list(*args),
+                )
             if snapshot.stage in {
                 Stage.KEYFRAMES_APPROVED,
                 Stage.AUDIO_REVIEW,

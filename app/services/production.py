@@ -401,6 +401,8 @@ class Production:
             return [self.studio.frames._job_view(session, job) for job in jobs]
 
     def _input_ids(self, job):
+        if job.operation == "render":
+            return job.parameters["input_version_ids"]
         if job.operation == "video":
             return [
                 value
@@ -438,6 +440,12 @@ class Production:
         transition(project.stage, f"generate_{job.operation}", project.paused)
         if asset.epoch != job.epoch or not self._dependencies_current(session, job):
             raise Conflict("Устарел исходный материал. Подготовьте новый запрос.")
+        if (
+            job.operation == "render"
+            and job.parameters["timeline"]["storyboard_version"]
+            != project.storyboard_version
+        ):
+            raise Conflict("Версия сценария изменилась. Подготовьте новый монтаж.")
         if job.operation == "audio":
             character = session.get(
                 Character, (project.owner_id, job.parameters["character_id"])
@@ -538,6 +546,12 @@ class Production:
                 ):
                     project.stage = transition(
                         project.stage, "generate_video", project.paused
+                    )
+                elif (
+                    job.operation == "render" and project.stage == Stage.VIDEO_APPROVED
+                ):
+                    project.stage = transition(
+                        project.stage, "generate_render", project.paused
                     )
             job.lease_token = uuid4().hex
             job.lease_until = datetime.now(UTC) + timedelta(minutes=15)

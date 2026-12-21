@@ -19,6 +19,48 @@ def _run(args, timeout=180, cwd=None):
         ) from exc
 
 
+def probe_path(
+    path: Path, stream_type: str, *, max_duration=180, input_format=None
+) -> dict:
+    args = ["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe"]
+    if input_format:
+        args.extend(["-f", input_format])
+    args.extend(["-show_format", "-show_streams", "-of", "json", str(path)])
+    result = _run(args, timeout=30)
+    try:
+        info = json.loads(result)
+        stream = next(
+            item for item in info["streams"] if item["codec_type"] == stream_type
+        )
+        duration = float(info["format"]["duration"])
+        if not math.isfinite(duration) or not 0 < duration <= max_duration:
+            raise ValueError
+        if stream_type == "video" and (
+            not 0 < stream.get("width", 0) <= 4096
+            or not 0 < stream.get("height", 0) <= 4096
+        ):
+            raise ValueError
+        audio = next(
+            (item for item in info["streams"] if item["codec_type"] == "audio"), {}
+        )
+        return {
+            "duration_seconds": duration,
+            "width": stream.get("width"),
+            "height": stream.get("height"),
+            "codec": stream.get("codec_name"),
+            "fps": stream.get("avg_frame_rate"),
+            "frame_count": stream.get("nb_frames"),
+            "audio_codec": audio.get("codec_name"),
+            "sample_rate": audio.get("sample_rate"),
+            "channels": audio.get("channels"),
+            "format": info["format"].get("format_name"),
+        }
+    except (KeyError, StopIteration, ValueError, TypeError) as exc:
+        raise WorkflowError(
+            "Не удалось проверить длительность или тип медиаматериала."
+        ) from exc
+
+
 def probe(data: bytes, extension: str, stream_type: str) -> dict:
     if (
         extension not in {"mp3", "wav", "mp4"}
@@ -29,44 +71,9 @@ def probe(data: bytes, extension: str, stream_type: str) -> dict:
     with TemporaryDirectory(prefix="nizya-probe-") as directory:
         path = Path(directory) / f"input.{extension}"
         path.write_bytes(data)
-        result = _run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file,pipe",
-                "-show_format",
-                "-show_streams",
-                "-of",
-                "json",
-                str(path),
-            ],
-            timeout=25,
+        return probe_path(
+            path, stream_type, input_format="mov" if extension == "mp4" else extension
         )
-    try:
-        info = json.loads(result)
-        stream = next(
-            item for item in info["streams"] if item["codec_type"] == stream_type
-        )
-        duration = float(info["format"]["duration"])
-        if not math.isfinite(duration) or not 0 < duration <= 180:
-            raise ValueError
-        if stream_type == "video" and (
-            not 0 < stream.get("width", 0) <= 4096
-            or not 0 < stream.get("height", 0) <= 4096
-        ):
-            raise ValueError
-    except (KeyError, StopIteration, ValueError, TypeError) as exc:
-        raise WorkflowError(
-            "Не удалось проверить длительность или тип медиаматериала."
-        ) from exc
-    return {
-        "duration_seconds": duration,
-        "width": stream.get("width"),
-        "height": stream.get("height"),
-        "codec": stream.get("codec_name"),
-    }
 
 
 VIDEO_FILTER = "scale=360:640:force_original_aspect_ratio=decrease,pad=360:640:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"

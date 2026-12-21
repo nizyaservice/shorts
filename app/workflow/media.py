@@ -54,7 +54,7 @@ def invalidate_scene_assets(
     assets = session.scalars(
         select(Asset).where(
             Asset.project_id == project_id,
-            or_(Asset.scene_id == scene_id, Asset.kind == "animatic"),
+            or_(Asset.scene_id == scene_id, Asset.kind.in_(["animatic", "render"])),
             or_(
                 Asset.kind.in_(kinds),
                 Asset.kind.startswith("audio:") if "audio" in kinds else False,
@@ -137,6 +137,19 @@ def production_stage(session, project, board):
         selected_version(session, assets, scene.scene_id, "video")
         for scene in board.scenes
     ):
+        render = assets.get((board.scenes[0].scene_id, "render"))
+        if render and approved_asset_version(session, render):
+            return Stage.FINAL_APPROVED
+        if render and session.scalar(
+            select(AssetVersion.id)
+            .where(
+                AssetVersion.asset_id == render.id,
+                AssetVersion.epoch == render.epoch,
+                AssetVersion.invalidated.is_(False),
+            )
+            .limit(1)
+        ):
+            return Stage.RENDER_REVIEW
         return Stage.VIDEO_APPROVED
     return (
         Stage.VIDEO_REVIEW

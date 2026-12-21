@@ -10,7 +10,7 @@ DEPENDENTS = {
     "sound_effects": {"render"},
     "subtitles": {"render"},
     "lip_sync": {"render"},
-    "animatic": set(),
+    "animatic": {"render"},
     "render": {"preview", "resolve_export"},
 }
 FIELD_ROOTS = {

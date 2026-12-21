@@ -201,6 +201,8 @@ class Jobs:
             if job.operation in IMAGE_OPERATIONS:
                 # Preserve the synchronous entry point but require a confirmed job for worker execution.
                 return self.studio.frames.run(owner, job_id)
+            if job.operation == "render":
+                return self.studio.renders.execute(owner, job_id)
             return self.studio.production.execute(owner, job_id)
         except WorkflowError as exc:
             # Preflight rejection before a remote request: release an untouched reservation.

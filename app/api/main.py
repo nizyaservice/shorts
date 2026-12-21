@@ -1,17 +1,20 @@
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import Field
+from starlette.concurrency import run_in_threadpool
 
 from app.config.logging import configure_events, event
 from app.config.settings import Settings
 from app.models.media import AudioRequest, FrameRequest, VideoRequest, VoiceRequest
+from app.models.render import RenderRequest
 from app.models.schemas import Schema
 from app.security.auth import api_owner
 from app.services.bootstrap import make_studio
 from app.services.library import Library
+from app.storage.local import MAX_REFERENCE_BYTES, MAX_UPLOAD_BYTES
 from app.workflow.engine import Conflict, NotFound, WorkflowError
 
 
@@ -44,7 +47,7 @@ def create_app(settings: Settings | None = None, studio=None) -> FastAPI:
     settings = settings or Settings()
     studio = studio or make_studio(settings)
     configure_events()
-    app = FastAPI(title="Nizya Studio", version="0.3.0")
+    app = FastAPI(title="Nizya Studio", version="0.4.0")
     bearer = HTTPBearer(auto_error=False)
 
     def owner(
@@ -271,6 +274,79 @@ def create_app(settings: Settings | None = None, studio=None) -> FastAPI:
     @app.get("/projects/{project_id}/image-costs")
     def image_costs(project_id: str, user: int = Depends(owner)):
         return studio.frames.costs(user, project_id)
+
+    @app.get("/projects/{project_id}/montage-media")
+    def montage_media(project_id: str, user: int = Depends(owner)):
+        return studio.project_media.list(user, project_id)
+
+    @app.post(
+        "/projects/{project_id}/montage-media",
+        status_code=201,
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/octet-stream": {
+                        "schema": {"type": "string", "format": "binary"}
+                    }
+                },
+            }
+        },
+    )
+    async def upload_montage_media(
+        project_id: str,
+        kind: Literal["music", "sfx", "logo"],
+        name: str,
+        request: Request,
+        user: int = Depends(owner),
+    ):
+        await run_in_threadpool(studio.get_project_status, user, project_id)
+        limit = MAX_REFERENCE_BYTES if kind == "logo" else MAX_UPLOAD_BYTES
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > limit:
+                raise HTTPException(413, "Файл превышает лимит загрузки.")
+            data.extend(chunk)
+        return await run_in_threadpool(
+            studio.project_media.upload, user, project_id, kind, name, bytes(data)
+        )
+
+    @app.post("/projects/{project_id}/renders", status_code=201)
+    def prepare_render(
+        project_id: str, body: RenderRequest | None = None, user: int = Depends(owner)
+    ):
+        return studio.renders.prepare(user, project_id, body)
+
+    @app.get("/projects/{project_id}/renders")
+    def list_renders(project_id: str, user: int = Depends(owner)):
+        return studio.renders.list(user, project_id)
+
+    @app.post("/projects/{project_id}/renders/restore")
+    def restore_render(
+        project_id: str, body: RestoreRequest, user: int = Depends(owner)
+    ):
+        return studio.renders.restore(user, project_id, body.version)
+
+    @app.get("/renders/{render_id}")
+    def get_render(render_id: str, user: int = Depends(owner)):
+        return studio.renders.get(user, render_id)
+
+    @app.post("/renders/{render_id}/approve")
+    def approve_render(render_id: str, user: int = Depends(owner)):
+        return studio.renders.approve(user, render_id)
+
+    @app.get("/renders/{render_id}/files/{kind}")
+    def render_file(render_id: str, kind: str, user: int = Depends(owner)):
+        artifact = studio.renders.artifact(user, render_id, kind)
+        return StreamingResponse(
+            studio.renders.storage.iter_bytes(artifact["key"]),
+            media_type=artifact["mime_type"],
+            headers={
+                "Content-Disposition": f'attachment; filename="{artifact["filename"]}"',
+                "Content-Length": str(studio.renders.storage.size(artifact["key"])),
+                "Cache-Control": "private, no-store",
+            },
+        )
 
     return app
 

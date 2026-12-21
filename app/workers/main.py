@@ -42,7 +42,13 @@ async def notify(studio, settings, bot):
     ):
         keyboard = None
         if job.version_id:
-            prefix = "fshow" if job.operation in IMAGE_OPERATIONS else "mshow"
+            prefix = (
+                "fshow"
+                if job.operation in IMAGE_OPERATIONS
+                else "rshow"
+                if job.operation == "render"
+                else "mshow"
+            )
             keyboard = InlineKeyboardMarkup(
                 inline_keyboard=[
                     [

@@ -26,6 +26,8 @@ class Stage(StrEnum):
     ANIMATIC_APPROVED = "animatic_approved"
     VIDEO_REVIEW = "video_review"
     VIDEO_APPROVED = "video_approved"
+    RENDER_REVIEW = "render_review"
+    FINAL_APPROVED = "final_approved"
 
 
 LATER_STAGES = {
@@ -34,6 +36,8 @@ LATER_STAGES = {
     Stage.ANIMATIC_APPROVED,
     Stage.VIDEO_REVIEW,
     Stage.VIDEO_APPROVED,
+    Stage.RENDER_REVIEW,
+    Stage.FINAL_APPROVED,
 }
 FRAME_STAGES = {
     Stage.SCRIPT_APPROVED,
@@ -41,7 +45,14 @@ FRAME_STAGES = {
     Stage.KEYFRAMES_APPROVED,
 } | LATER_STAGES
 AUDIO_STAGES = {Stage.KEYFRAMES_APPROVED} | LATER_STAGES
-VIDEO_STAGES = {Stage.ANIMATIC_APPROVED, Stage.VIDEO_REVIEW, Stage.VIDEO_APPROVED}
+VIDEO_STAGES = {
+    Stage.ANIMATIC_APPROVED,
+    Stage.VIDEO_REVIEW,
+    Stage.VIDEO_APPROVED,
+    Stage.RENDER_REVIEW,
+    Stage.FINAL_APPROVED,
+}
+RENDER_STAGES = {Stage.VIDEO_APPROVED, Stage.RENDER_REVIEW, Stage.FINAL_APPROVED}
 
 TRANSITIONS = {
     "idea": ({Stage.IDEA, Stage.CONCEPT_REVIEW}, Stage.CONCEPT_REVIEW),
@@ -76,6 +87,8 @@ TRANSITIONS = {
     "generate_video": (VIDEO_STAGES, Stage.VIDEO_REVIEW),
     "approve_video": (VIDEO_STAGES, Stage.VIDEO_REVIEW),
     "approve_videos": (VIDEO_STAGES, Stage.VIDEO_APPROVED),
+    "generate_render": (RENDER_STAGES, Stage.RENDER_REVIEW),
+    "approve_render": (RENDER_STAGES, Stage.FINAL_APPROVED),
     "approve_script": ({Stage.SCRIPT_REVIEW}, Stage.SCRIPT_APPROVED),
 }
 

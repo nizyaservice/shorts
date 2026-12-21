@@ -5,6 +5,7 @@ from openai import OpenAI, OpenAIError
 from pydantic import BaseModel, ValidationError
 
 from app.config.settings import Settings
+from app.models.render import MixChange, RenderRequest
 from app.models.schemas import Concept, Intent, SceneContent, Script
 from app.workflow.engine import WorkflowError
 
@@ -89,6 +90,13 @@ class OpenAIProvider:
     def interpret(self, text: str, context: dict) -> Intent:
         return self._parse(
             Intent,
-            "Классифицируй намерение пользователя в текущем проекте. approve только при явном утверждении, next при явном продолжении, restore для указанной сцены. Для ключевого кадра используй generate_frame (новый вариант), edit_frame (правка изображения с номером сцены и по возможности версией), restore_frame (вернуться к варианту кадра), approve_frame (явное утверждение кадра с номером сцены и явно указанной пользователем точной версией; при неопределённости clarify), frames (просмотр кадров). Для озвучки используй generate_audio, для чернового монтажа generate_animatic, для генерации или правки видеофрагмента generate_video (номер сцены при точечной правке), для статуса медиаматериалов production. Для правки сценария используй revise_scene. Если несколько сцен или глобальные правила — clarify. Не реализуй правку здесь.",
+            "Классифицируй намерение пользователя в текущем проекте. approve только при явном утверждении, next при явном продолжении, restore для указанной сцены. Для ключевого кадра используй generate_frame (новый вариант), edit_frame (правка изображения с номером сцены и по возможности версией), restore_frame (вернуться к варианту кадра), approve_frame (явное утверждение кадра с номером сцены и явно указанной пользователем точной версией; при неопределённости clarify), frames (просмотр кадров). Для озвучки используй generate_audio, для чернового монтажа generate_animatic, для генерации или правки видеофрагмента generate_video (номер сцены при точечной правке), для статуса медиаматериалов production. Для финального монтажа используй render_video, для изменения параметров микса revise_render, для просмотра renders. restore_render для явного возврата предыдущей версии финального монтажа, approve_render только при явном утверждении точной версии финального монтажа. Для правки сценария используй revise_scene. Если несколько сцен или глобальные правила — clarify. Не реализуй правку здесь.",
             {"text": text, "context": context},
+        )
+
+    def adjust_mix(self, text: str, options: RenderRequest, context: dict) -> MixChange:
+        return self._parse(
+            MixChange,
+            "Интерпретируй локальную правку финального монтажа. Возвращай только изменённые значения, остальные поля null. Учитывай текущие уровни громкости в дБ. Если требуются изменения, которых нет в схеме, уточни через reply. Не меняй глобальные правила и не утверждай результат.",
+            {"text": text, "options": options.model_dump(), "context": context},
         )

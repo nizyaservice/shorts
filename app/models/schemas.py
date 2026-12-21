@@ -63,6 +63,11 @@ class Intent(Schema):
         "generate_animatic",
         "generate_video",
         "production",
+        "render_video",
+        "revise_render",
+        "renders",
+        "approve_render",
+        "restore_render",
     ]
     scene_number: int | None
     instruction: str

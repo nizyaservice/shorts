@@ -1,5 +1,6 @@
 from typing import Protocol
 
+from app.models.render import MixChange, RenderRequest
 from app.models.schemas import Concept, Intent, SceneContent, Script
 
 
@@ -10,3 +11,7 @@ class CreativeProvider(Protocol):
         self, scene: SceneContent, instruction: str, context: dict
     ) -> SceneContent: ...
     def interpret(self, text: str, context: dict) -> Intent: ...
+
+    def adjust_mix(
+        self, text: str, options: RenderRequest, context: dict
+    ) -> MixChange: ...

@@ -14,9 +14,10 @@ from app.models.media import (
     VoiceRequest,
     VoiceSettings,
 )
+from app.models.render import RenderRequest
 from app.services.bootstrap import make_studio
 from app.services.library import Library
-from app.storage.local import MAX_REFERENCE_BYTES, LocalStorage
+from app.storage.local import MAX_REFERENCE_BYTES, MAX_UPLOAD_BYTES, LocalStorage
 from app.workflow.engine import WorkflowError
 
 
@@ -30,7 +31,9 @@ def display(result):
 
 
 def wait_demo_job(studio, owner, job_id):
-    deadline = monotonic() + 180
+    deadline = monotonic() + (
+        1800 if studio.jobs.get(owner, job_id).operation == "render" else 180
+    )
     while monotonic() < deadline:
         job = studio.jobs.get(owner, job_id)
         if job.status == "ready":
@@ -66,6 +69,9 @@ def main():
         "demo",
         "frame-demo",
         "production-demo",
+        "render-demo",
+        "render-list",
+        "montage-media",
         "production",
         "jobs",
         "costs",
@@ -136,6 +142,33 @@ def main():
     media_download = commands.add_parser("media-download")
     media_download.add_argument("id")
     media_download.add_argument("file", type=Path)
+    render = commands.add_parser("render-prepare")
+    render.add_argument(
+        "--options", help="JSON с параметрами монтажа; остальные настройки сохраняются"
+    )
+    restore_render = commands.add_parser("render-restore")
+    restore_render.add_argument("--version", type=int)
+    for name in ("render-status", "render-approve"):
+        commands.add_parser(name).add_argument("id")
+    render_download = commands.add_parser("render-download")
+    render_download.add_argument("id")
+    render_download.add_argument(
+        "kind",
+        choices=[
+            "final",
+            "preview",
+            "subtitles",
+            "timeline",
+            "fcpxml",
+            "package",
+            "mix",
+        ],
+    )
+    render_download.add_argument("file", type=Path)
+    upload = commands.add_parser("montage-upload")
+    upload.add_argument("kind", choices=["music", "sfx", "logo"])
+    upload.add_argument("name")
+    upload.add_argument("file", type=Path)
     args = parser.parse_args()
     settings = Settings()
     studio = make_studio(settings)
@@ -279,7 +312,42 @@ def main():
                 with args.file.open("xb") as output:
                     output.write(content)
                 result = {"file": str(args.file)}
-            case "production-demo":
+            case "montage-upload":
+                limit = MAX_REFERENCE_BYTES if args.kind == "logo" else MAX_UPLOAD_BYTES
+                if args.file.stat().st_size > limit:
+                    raise WorkflowError("Файл превышает лимит загрузки.")
+                result = studio.project_media.upload(
+                    *common, args.kind, args.name, args.file.read_bytes()
+                )
+            case "montage-media":
+                result = studio.project_media.list(*common)
+            case "render-prepare":
+                if args.options and not isinstance(json.loads(args.options), dict):
+                    raise WorkflowError("Параметры монтажа должны быть объектом JSON.")
+                request = (
+                    RenderRequest.model_validate(
+                        {
+                            **studio.renders.options(*common).model_dump(),
+                            **json.loads(args.options),
+                        }
+                    )
+                    if args.options
+                    else None
+                )
+                result = studio.renders.prepare(*common, request)
+            case "render-list":
+                result = studio.renders.list(*common)
+            case "render-status":
+                result = studio.renders.get(owner, args.id)
+            case "render-approve":
+                result = studio.renders.approve(owner, args.id)
+            case "render-restore":
+                result = studio.renders.restore(*common, args.version)
+            case "render-download":
+                artifact = studio.renders.artifact(owner, args.id, args.kind)
+                studio.renders.storage.copy_to(artifact["key"], args.file)
+                result = {"file": str(args.file), "size": artifact["size"]}
+            case "production-demo" | "render-demo":
                 if any(
                     mode != "mock"
                     for mode in (
@@ -321,12 +389,46 @@ def main():
                 for job in video_jobs:
                     completed = wait_demo_job(studio, owner, job.id)
                     studio.production.approve(owner, completed.version_id)
-                result = {
-                    "project": studio.get_project_status(*common),
-                    "production": studio.production.status(*common),
-                    "animatic_id": animatic.version_id,
-                    "costs": studio.budget.costs(*common),
-                }
+                if args.command == "render-demo":
+                    # Demo-only attachments are explicitly labelled mock, never brand canon.
+                    from io import BytesIO
+
+                    from PIL import Image, ImageDraw
+
+                    from app.providers.media.mock import MockAudioProvider
+
+                    tone = (
+                        MockAudioProvider()
+                        .generate("mock", "Тестовая подложка", "mock-nizya", {})
+                        .data
+                    )
+                    studio.project_media.upload(*common, "music", "Mock music", tone)
+                    studio.project_media.upload(*common, "sfx", "Акцент действия", tone)
+                    logo = Image.new("RGBA", (240, 100), (180, 130, 250, 210))
+                    ImageDraw.Draw(logo).text(
+                        (24, 28), "MOCK", fill="black", font_size=32
+                    )
+                    image = BytesIO()
+                    logo.save(image, "PNG")
+                    studio.project_media.upload(
+                        *common, "logo", "Mock logo", image.getvalue()
+                    )
+                    job = studio.renders.prepare(*common)
+                    studio.jobs.confirm(owner, [job.id])
+                    completed = wait_demo_job(studio, owner, job.id)
+                    final = studio.renders.approve(owner, completed.version_id)
+                    result = {
+                        "project": studio.get_project_status(*common),
+                        "render": final,
+                        "costs": studio.budget.costs(*common),
+                    }
+                else:
+                    result = {
+                        "project": studio.get_project_status(*common),
+                        "production": studio.production.status(*common),
+                        "animatic_id": animatic.version_id,
+                        "costs": studio.budget.costs(*common),
+                    }
             case "frame-demo":
                 if settings.agent_mode != "mock" or settings.image_provider != "mock":
                     raise WorkflowError(
@@ -398,7 +500,7 @@ def main():
                 }
         display(result)
         event("cli_command_completed", command=args.command)
-    except (WorkflowError, OSError, ValidationError) as exc:
+    except (WorkflowError, OSError, ValidationError, json.JSONDecodeError) as exc:
         event(
             "cli_command_rejected", command=args.command, error_type=type(exc).__name__
         )

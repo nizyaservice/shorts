@@ -31,6 +31,8 @@ async def send_production(message, status):
         and status.missing_videos
     ):
         rows.append([_button("Подготовить видео", f"vgen:{pid}")])
+    if status.stage in {"video_approved", "render_review", "final_approved"}:
+        rows.append([_button("Финальный монтаж", f"renders:{pid}")])
     await message.answer(
         f"Производство · {status.stage}\nРеплик к согласованию: {len(status.missing_audio)}\nВидеосцен к согласованию: {len(status.missing_videos)}",
         reply_markup=_markup(rows),
