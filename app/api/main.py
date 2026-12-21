@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
@@ -7,10 +7,11 @@ from pydantic import Field
 
 from app.config.logging import configure_events, event
 from app.config.settings import Settings
-from app.models.media import FrameRequest
+from app.models.media import AudioRequest, FrameRequest, VideoRequest, VoiceRequest
 from app.models.schemas import Schema
 from app.security.auth import api_owner
 from app.services.bootstrap import make_studio
+from app.services.library import Library
 from app.workflow.engine import Conflict, NotFound, WorkflowError
 
 
@@ -27,6 +28,10 @@ class ApprovalRequest(Schema):
     version: int = Field(gt=0)
 
 
+class ConfirmJobs(Schema):
+    job_ids: list[str] = Field(min_length=1, max_length=100)
+
+
 class ReconcileRequest(Schema):
     checked_provider: bool
 
@@ -39,7 +44,7 @@ def create_app(settings: Settings | None = None, studio=None) -> FastAPI:
     settings = settings or Settings()
     studio = studio or make_studio(settings)
     configure_events()
-    app = FastAPI(title="Nizya Studio", version="0.2.0")
+    app = FastAPI(title="Nizya Studio", version="0.3.0")
     bearer = HTTPBearer(auto_error=False)
 
     def owner(
@@ -182,9 +187,86 @@ def create_app(settings: Settings | None = None, studio=None) -> FastAPI:
 
     @app.post("/projects/{project_id}/scenes/{number}/frames/restore")
     def restore_frame(
-        project_id: str, number: int, body: RestoreRequest, user: int = Depends(owner)
+        project_id: str,
+        number: int,
+        body: RestoreRequest,
+        slot: Literal["start", "end"] = "start",
+        user: int = Depends(owner),
     ):
-        return studio.frames.restore(user, project_id, number, body.version)
+        return studio.frames.restore(user, project_id, number, body.version, slot=slot)
+
+    @app.post("/library/characters/{character_id}/voice")
+    def voice(character_id: str, body: VoiceRequest, user: int = Depends(owner)):
+        return Library(studio.sessions, studio.frames.storage).set_voice(
+            user, character_id, body
+        )
+
+    @app.get("/projects/{project_id}/production")
+    def production(project_id: str, user: int = Depends(owner)):
+        return studio.production.status(user, project_id)
+
+    @app.post("/projects/{project_id}/audio-jobs", status_code=201)
+    def audio_jobs(
+        project_id: str,
+        body: AudioRequest,
+        scene: int | None = None,
+        user: int = Depends(owner),
+    ):
+        return studio.production.prepare_audio(user, project_id, scene, body)
+
+    @app.post("/projects/{project_id}/animatic-job", status_code=201)
+    def animatic_job(project_id: str, user: int = Depends(owner)):
+        return studio.production.prepare_animatic(user, project_id)
+
+    @app.post("/projects/{project_id}/video-jobs", status_code=201)
+    def video_jobs(
+        project_id: str,
+        body: VideoRequest,
+        scene: int | None = None,
+        user: int = Depends(owner),
+    ):
+        return studio.production.prepare_video(user, project_id, scene, body)
+
+    @app.get("/projects/{project_id}/jobs")
+    def jobs(project_id: str, user: int = Depends(owner)):
+        return studio.jobs.list(user, project_id)
+
+    @app.get("/jobs/{job_id}")
+    def job(job_id: str, user: int = Depends(owner)):
+        return studio.jobs.get(user, job_id)
+
+    @app.post("/jobs/confirm")
+    def confirm(body: ConfirmJobs, user: int = Depends(owner)):
+        return studio.jobs.confirm(user, body.job_ids)
+
+    @app.post("/jobs/{job_id}/confirm-batch")
+    def confirm_batch(job_id: str, user: int = Depends(owner)):
+        return studio.jobs.confirm_batch(user, job_id)
+
+    @app.post("/jobs/{job_id}/cancel")
+    def cancel(job_id: str, user: int = Depends(owner)):
+        return studio.jobs.cancel(user, job_id)
+
+    @app.post("/jobs/{job_id}/reconcile")
+    def reconcile(job_id: str, body: ReconcileRequest, user: int = Depends(owner)):
+        return studio.jobs.reconcile(user, job_id, body.checked_provider)
+
+    @app.get("/media/{version_id}")
+    def media(version_id: str, user: int = Depends(owner)):
+        return studio.production.get_version(user, version_id)
+
+    @app.get("/media/{version_id}/file")
+    def media_file(version_id: str, user: int = Depends(owner)):
+        content, mime_type = studio.production.file(user, version_id)
+        return Response(content, media_type=mime_type)
+
+    @app.post("/media/{version_id}/approve")
+    def approve_media(version_id: str, user: int = Depends(owner)):
+        return studio.production.approve(user, version_id)
+
+    @app.get("/projects/{project_id}/costs")
+    def costs(project_id: str, user: int = Depends(owner)):
+        return studio.budget.costs(user, project_id)
 
     @app.get("/projects/{project_id}/image-costs")
     def image_costs(project_id: str, user: int = Depends(owner)):

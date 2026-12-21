@@ -18,7 +18,13 @@ from app.models.db import (
     UserMessage,
     UserProfile,
 )
-from app.models.media import FrameChatResult, FrameRequest
+from app.models.media import (
+    AudioRequest,
+    FrameChatResult,
+    FrameRequest,
+    ProductionChatResult,
+    VideoRequest,
+)
 from app.models.schemas import (
     ChatResult,
     Concept,
@@ -32,7 +38,10 @@ from app.providers.creative import CreativeProvider
 from app.services.library import ensure_library, library_context
 from app.workflow.dependencies import invalidated_by
 from app.workflow.engine import Conflict, NotFound, Stage, WorkflowError, transition
-from app.workflow.media import invalidate_scene_assets, keyframes_ready
+from app.workflow.media import (
+    invalidate_scene_assets,
+    keyframes_ready,
+)
 
 
 def project_view(project: Project) -> ProjectView:
@@ -498,7 +507,17 @@ class Studio:
                     invalidated=invalidated,
                 )
             )
-            invalidate_scene_assets(session, project.id, scene.scene_id, invalidated)
+            changed_dialogues = {
+                index + 1
+                for index in range(
+                    max(len(original.dialogues), len(replacement.dialogues))
+                )
+                if original.dialogues[index : index + 1]
+                != replacement.dialogues[index : index + 1]
+            }
+            invalidate_scene_assets(
+                session, project.id, scene.scene_id, invalidated, changed_dialogues
+            )
             self._message(session, project, instruction)
             session.flush()
             return ChatResult(
@@ -608,7 +627,7 @@ class Studio:
 
     def chat(
         self, owner: int, project_id: str | None, text: str
-    ) -> ChatResult | FrameChatResult:
+    ) -> ChatResult | FrameChatResult | ProductionChatResult:
         text = checked_text(text)
         snapshot, context = self._snapshot(owner, project_id)
         args = (owner, snapshot.id)
@@ -730,6 +749,36 @@ class Studio:
                 project=self.get_project_status(*args),
                 jobs=jobs,
             )
+        if intent.action in {
+            "generate_audio",
+            "generate_animatic",
+            "generate_video",
+            "production",
+        }:
+            if intent.action == "production":
+                return ProductionChatResult(
+                    message="Медиаматериалы проекта",
+                    project=snapshot,
+                    media=self.production.status(*args),
+                )
+            if intent.action == "generate_audio":
+                jobs = self.production.prepare_audio(
+                    *args, intent.scene_number, AudioRequest()
+                )
+            elif intent.action == "generate_animatic":
+                jobs = [self.production.prepare_animatic(*args)]
+            else:
+                jobs = self.production.prepare_video(
+                    *args,
+                    intent.scene_number,
+                    VideoRequest(instruction=intent.instruction or text),
+                )
+            return ProductionChatResult(
+                message="Подготовлены запросы. Подтвердите запуск.",
+                project=self.get_project_status(*args),
+                jobs=jobs,
+                media=self.production.status(*args) if not jobs else None,
+            )
         if intent.action == "approve":
             if snapshot.stage == Stage.CONCEPT_REVIEW:
                 return self.approve_stage(
@@ -749,6 +798,19 @@ class Studio:
                 )
             raise WorkflowError("На текущем этапе нет материала для согласования.")
         if intent.action == "next":
+            if snapshot.stage in {
+                Stage.KEYFRAMES_APPROVED,
+                Stage.AUDIO_REVIEW,
+                Stage.ANIMATIC_REVIEW,
+                Stage.ANIMATIC_APPROVED,
+                Stage.VIDEO_REVIEW,
+                Stage.VIDEO_APPROVED,
+            }:
+                return ProductionChatResult(
+                    message="Выберите следующее действие производства.",
+                    project=snapshot,
+                    media=self.production.status(*args),
+                )
             if snapshot.stage in {
                 Stage.SCRIPT_APPROVED,
                 Stage.KEYFRAMES_REVIEW,

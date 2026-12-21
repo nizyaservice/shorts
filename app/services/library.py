@@ -133,3 +133,97 @@ class Library:
             if reference is None or reference.owner_id != owner:
                 raise NotFound("Референс не найден.")
             reference.approved = True
+
+    def set_voice(self, owner, character_id, request):
+        from app.models.db import (
+            Asset,
+            Project,
+            SceneVersion,
+            Storyboard,
+            StoryboardScene,
+        )
+        from app.models.media import VoiceRequest
+        from app.models.schemas import SceneContent
+        from app.services.budget import lock_budget
+        from app.workflow.engine import NotFound, Stage, WorkflowError
+        from app.workflow.media import invalidate_scene_assets
+
+        request = VoiceRequest.model_validate(request.model_dump())
+        if not request.confirmed:
+            raise WorkflowError("Подтвердите изменение постоянного голоса персонажа.")
+        settings = request.settings.model_dump(exclude_none=True)
+        with self.sessions.begin() as session:
+            lock_budget(session)
+            ensure_library(session, owner)
+            character = session.get(Character, (owner, character_id))
+            if character is None:
+                raise NotFound("Персонаж не найден.")
+            if (
+                character.voice_id == request.voice_id
+                and character.voice_settings == settings
+            ):
+                return {
+                    "character_id": character_id,
+                    "voice_id": character.voice_id,
+                    "voice_settings": settings,
+                }
+            character.voice_id = request.voice_id
+            character.voice_settings = settings
+            projects = session.scalars(
+                select(Project)
+                .where(Project.owner_id == owner, Project.storyboard_version > 0)
+                .with_for_update()
+            ).all()
+            for project in projects:
+                versions = session.scalars(
+                    select(SceneVersion)
+                    .join(
+                        StoryboardScene,
+                        StoryboardScene.scene_version_id == SceneVersion.id,
+                    )
+                    .join(Storyboard, Storyboard.id == StoryboardScene.storyboard_id)
+                    .where(
+                        Storyboard.project_id == project.id,
+                        Storyboard.version == project.storyboard_version,
+                    )
+                ).all()
+                changed = False
+                for version in versions:
+                    content = SceneContent.model_validate(version.content)
+                    slots = {
+                        index
+                        for index, line in enumerate(content.dialogues, 1)
+                        if line.character_id == character_id
+                    }
+                    if not slots:
+                        continue
+                    assets = session.scalars(
+                        select(Asset).where(
+                            Asset.scene_id == version.scene_id,
+                            Asset.kind.in_([f"audio:{index}" for index in slots]),
+                        )
+                    ).all()
+                    if assets:
+                        invalidate_scene_assets(
+                            session,
+                            project.id,
+                            version.scene_id,
+                            ["audio", "animatic", "subtitles", "lip_sync", "render"],
+                            slots,
+                        )
+                        changed = True
+                if changed:
+                    project.row_version += 1
+                    if project.stage in {
+                        Stage.AUDIO_REVIEW,
+                        Stage.ANIMATIC_REVIEW,
+                        Stage.ANIMATIC_APPROVED,
+                        Stage.VIDEO_REVIEW,
+                        Stage.VIDEO_APPROVED,
+                    }:
+                        project.stage = Stage.AUDIO_REVIEW
+            return {
+                "character_id": character_id,
+                "voice_id": character.voice_id,
+                "voice_settings": settings,
+            }

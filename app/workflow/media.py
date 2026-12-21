@@ -1,4 +1,4 @@
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from app.models.db import Asset, AssetDependency, AssetVersion
 
@@ -44,16 +44,32 @@ def invalidate_dependents(session, project_id: str, upstream_ids: list[str]):
             upstream_ids.append(version.id)
 
 
-def invalidate_scene_assets(session, project_id: str, scene_id: str, kinds: list[str]):
+def invalidate_scene_assets(
+    session,
+    project_id: str,
+    scene_id: str,
+    kinds: list[str],
+    dialogue_slots: set[int] | None = None,
+):
     assets = session.scalars(
         select(Asset).where(
             Asset.project_id == project_id,
-            Asset.scene_id == scene_id,
-            Asset.kind.in_(kinds),
+            or_(Asset.scene_id == scene_id, Asset.kind == "animatic"),
+            or_(
+                Asset.kind.in_(kinds),
+                Asset.kind.startswith("audio:") if "audio" in kinds else False,
+                Asset.kind == "keyframe_end" if "keyframe" in kinds else False,
+            ),
         )
     ).all()
     sources = []
     for asset in assets:
+        if (
+            asset.kind.startswith("audio:")
+            and dialogue_slots is not None
+            and int(asset.kind.split(":")[1]) not in dialogue_slots
+        ):
+            continue
         sources.extend(
             session.scalars(
                 select(AssetVersion.id).where(
@@ -76,3 +92,54 @@ def keyframes_ready(session, project_id: str, scene_ids: set[str]) -> bool:
         if approved_asset_version(session, asset) is not None
     }
     return bool(scene_ids) and scene_ids <= approved
+
+
+def scene_assets(session, project_id):
+    assets = session.scalars(select(Asset).where(Asset.project_id == project_id)).all()
+    return {(asset.scene_id, asset.kind): asset for asset in assets}
+
+
+def selected_version(session, assets, scene_id, kind):
+    asset = assets.get((scene_id, kind))
+    return approved_asset_version(session, asset) if asset else None
+
+
+def production_stage(session, project, board):
+    from app.workflow.engine import Stage
+
+    assets = scene_assets(session, project.id)
+    if not all(
+        selected_version(session, assets, scene.scene_id, "keyframe")
+        for scene in board.scenes
+    ):
+        return (
+            Stage.KEYFRAMES_REVIEW
+            if any(kind.startswith("keyframe") for _, kind in assets)
+            else Stage.SCRIPT_APPROVED
+        )
+    audio_slots = [
+        (scene.scene_id, f"audio:{index}")
+        for scene in board.scenes
+        for index in range(1, len(scene.dialogues) + 1)
+    ]
+    if not all(selected_version(session, assets, *slot) for slot in audio_slots):
+        return (
+            Stage.AUDIO_REVIEW
+            if any(kind.startswith("audio:") for _, kind in assets)
+            else Stage.KEYFRAMES_APPROVED
+        )
+    animatic = selected_version(session, assets, board.scenes[0].scene_id, "animatic")
+    if not animatic:
+        if (board.scenes[0].scene_id, "animatic") in assets:
+            return Stage.ANIMATIC_REVIEW
+        return Stage.AUDIO_REVIEW if audio_slots else Stage.KEYFRAMES_APPROVED
+    if all(
+        selected_version(session, assets, scene.scene_id, "video")
+        for scene in board.scenes
+    ):
+        return Stage.VIDEO_APPROVED
+    return (
+        Stage.VIDEO_REVIEW
+        if any(kind == "video" for _, kind in assets)
+        else Stage.ANIMATIC_APPROVED
+    )

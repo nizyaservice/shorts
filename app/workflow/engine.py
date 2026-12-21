@@ -21,7 +21,27 @@ class Stage(StrEnum):
     SCRIPT_APPROVED = "script_approved"
     KEYFRAMES_REVIEW = "keyframes_review"
     KEYFRAMES_APPROVED = "keyframes_approved"
+    AUDIO_REVIEW = "audio_review"
+    ANIMATIC_REVIEW = "animatic_review"
+    ANIMATIC_APPROVED = "animatic_approved"
+    VIDEO_REVIEW = "video_review"
+    VIDEO_APPROVED = "video_approved"
 
+
+LATER_STAGES = {
+    Stage.AUDIO_REVIEW,
+    Stage.ANIMATIC_REVIEW,
+    Stage.ANIMATIC_APPROVED,
+    Stage.VIDEO_REVIEW,
+    Stage.VIDEO_APPROVED,
+}
+FRAME_STAGES = {
+    Stage.SCRIPT_APPROVED,
+    Stage.KEYFRAMES_REVIEW,
+    Stage.KEYFRAMES_APPROVED,
+} | LATER_STAGES
+AUDIO_STAGES = {Stage.KEYFRAMES_APPROVED} | LATER_STAGES
+VIDEO_STAGES = {Stage.ANIMATIC_APPROVED, Stage.VIDEO_REVIEW, Stage.VIDEO_APPROVED}
 
 TRANSITIONS = {
     "idea": ({Stage.IDEA, Stage.CONCEPT_REVIEW}, Stage.CONCEPT_REVIEW),
@@ -33,21 +53,29 @@ TRANSITIONS = {
             Stage.SCRIPT_APPROVED,
             Stage.KEYFRAMES_REVIEW,
             Stage.KEYFRAMES_APPROVED,
-        },
+        }
+        | LATER_STAGES,
         Stage.SCRIPT_REVIEW,
     ),
     "generate_keyframe": (
-        {Stage.SCRIPT_APPROVED, Stage.KEYFRAMES_REVIEW, Stage.KEYFRAMES_APPROVED},
+        FRAME_STAGES,
         Stage.KEYFRAMES_REVIEW,
     ),
     "approve_keyframe": (
-        {Stage.SCRIPT_APPROVED, Stage.KEYFRAMES_REVIEW, Stage.KEYFRAMES_APPROVED},
+        FRAME_STAGES,
         Stage.KEYFRAMES_REVIEW,
     ),
     "approve_keyframes": (
-        {Stage.SCRIPT_APPROVED, Stage.KEYFRAMES_REVIEW, Stage.KEYFRAMES_APPROVED},
+        FRAME_STAGES,
         Stage.KEYFRAMES_APPROVED,
     ),
+    "generate_audio": (AUDIO_STAGES, Stage.AUDIO_REVIEW),
+    "approve_audio": (AUDIO_STAGES, Stage.AUDIO_REVIEW),
+    "generate_animatic": (AUDIO_STAGES, Stage.ANIMATIC_REVIEW),
+    "approve_animatic": (AUDIO_STAGES, Stage.ANIMATIC_APPROVED),
+    "generate_video": (VIDEO_STAGES, Stage.VIDEO_REVIEW),
+    "approve_video": (VIDEO_STAGES, Stage.VIDEO_REVIEW),
+    "approve_videos": (VIDEO_STAGES, Stage.VIDEO_APPROVED),
     "approve_script": ({Stage.SCRIPT_REVIEW}, Stage.SCRIPT_APPROVED),
 }
 

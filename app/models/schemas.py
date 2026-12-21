@@ -59,6 +59,10 @@ class Intent(Schema):
         "restore_frame",
         "approve_frame",
         "frames",
+        "generate_audio",
+        "generate_animatic",
+        "generate_video",
+        "production",
     ]
     scene_number: int | None
     instruction: str

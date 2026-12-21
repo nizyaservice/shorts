@@ -199,6 +199,7 @@ class GenerationJob(Base):
     __tablename__ = "generation_jobs"
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    batch_id: Mapped[str | None] = mapped_column(String(32), index=True)
     asset_id: Mapped[str] = mapped_column(ForeignKey("assets.id"), index=True)
     source_scene_version_id: Mapped[str] = mapped_column(
         ForeignKey("scene_versions.id")
@@ -220,6 +221,19 @@ class GenerationJob(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_token: Mapped[str | None] = mapped_column(String(32))
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    poll_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cancel_requested: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false()
+    )
+    notify_chat_id: Mapped[int | None] = mapped_column(BigInteger)
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    notification_attempts: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0"
+    )
 
 
 class AssetVersion(Base):
@@ -244,6 +258,7 @@ class AssetVersion(Base):
     mime_type: Mapped[str] = mapped_column(String(100))
     width: Mapped[int | None] = mapped_column(Integer)
     height: Mapped[int | None] = mapped_column(Integer)
+    details: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     __table_args__ = (UniqueConstraint("asset_id", "version"),)
 
@@ -273,3 +288,19 @@ class BudgetLock(Base):
 
     __tablename__ = "budget_lock"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+
+
+class CostRecord(Base):
+    __tablename__ = "cost_records"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    job_id: Mapped[str | None] = mapped_column(
+        ForeignKey("generation_jobs.id"), unique=True
+    )
+    provider: Mapped[str] = mapped_column(String(30))
+    operation: Mapped[str] = mapped_column(String(30))
+    estimate_cents: Mapped[int] = mapped_column(Integer)
+    actual_cents: Mapped[int | None] = mapped_column(Integer)
+    usage: Mapped[dict | None] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

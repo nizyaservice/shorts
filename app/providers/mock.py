@@ -186,6 +186,34 @@ class MockProvider:
                 action = "generate_frame"
             elif number and any(word in lower for word in ("покажи", "просмотр")):
                 action = "frames"
+        elif context["project"]["stage"] not in {"idea", "concept_review"} and any(
+            word in lower for word in ("черновой монтаж", "аниматик")
+        ):
+            action = (
+                "generate_animatic"
+                if any(
+                    word in lower for word in ("создай", "сделай", "собери", "сгенер")
+                )
+                else "production"
+            )
+        elif (
+            context["project"]["stage"] not in {"idea", "concept_review"}
+            and "озвуч" in lower
+        ):
+            action = (
+                "generate_audio"
+                if any(
+                    word in lower
+                    for word in ("создай", "сделай", "сгенер", "передел", "озвучь")
+                )
+                else "production"
+            )
+        elif (
+            context["project"]["stage"] not in {"idea", "concept_review"}
+            and "видео" in lower
+            and any(word in lower for word in ("создай", "сделай", "сгенер", "передел"))
+        ):
+            action = "generate_video"
         elif number and "верни" in lower:
             action = "restore"
         elif number:

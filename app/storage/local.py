@@ -9,6 +9,7 @@ from app.workflow.engine import WorkflowError
 
 MAX_REFERENCE_BYTES = 10 * 1024 * 1024
 MAX_IMAGE_BYTES = 40 * 1024 * 1024
+MAX_MEDIA_BYTES = 100 * 1024 * 1024
 
 
 class Storage(Protocol):
@@ -16,6 +17,15 @@ class Storage(Protocol):
     def save_frame(
         self, project_id: str, scene_number: int, version_id: str, content: bytes
     ) -> tuple[str, int, int]: ...
+    def save_media(
+        self,
+        project_id: str,
+        scene_number: int,
+        version_id: str,
+        kind: str,
+        extension: str,
+        content: bytes,
+    ) -> str: ...
     def read(self, key: str) -> bytes: ...
     def delete(self, key: str) -> None: ...
 
@@ -80,14 +90,45 @@ class LocalStorage:
         )
         return self._save_image(key, content, MAX_IMAGE_BYTES, portrait=True)
 
+    def save_media(
+        self, project_id, scene_number, version_id, kind, extension, content
+    ):
+        if (
+            kind not in {"audio", "video", "animatic"}
+            or extension not in {"mp3", "wav", "mp4"}
+            or not content
+            or len(content) > MAX_MEDIA_BYTES
+        ):
+            raise WorkflowError("Недопустимый формат или размер медиаматериала.")
+        prefix = (
+            f"projects/{project_id}/scenes/{scene_number:03}/{kind}"
+            if kind != "animatic"
+            else f"projects/{project_id}/animatic"
+        )
+        key = f"{prefix}/{version_id}.{extension}"
+        path = self._path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with path.open("xb") as output:
+                try:
+                    output.write(content)
+                except OSError:
+                    path.unlink(missing_ok=True)
+                    raise
+        except OSError as exc:
+            raise WorkflowError("Не удалось сохранить медиаматериал.") from exc
+        return key
+
     def read(self, key: str) -> bytes:
         path = self._path(key)
         try:
-            if path.stat().st_size > MAX_IMAGE_BYTES:
-                raise WorkflowError("Файл изображения превышает допустимый размер.")
+            if path.stat().st_size > (
+                MAX_IMAGE_BYTES if path.suffix == ".png" else MAX_MEDIA_BYTES
+            ):
+                raise WorkflowError("Файл превышает допустимый размер.")
             return path.read_bytes()
         except OSError as exc:
-            raise WorkflowError("Файл изображения недоступен.") from exc
+            raise WorkflowError("Файл недоступен.") from exc
 
     def delete(self, key: str) -> None:
         self._path(key).unlink(missing_ok=True)

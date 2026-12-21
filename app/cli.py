@@ -1,12 +1,19 @@
 import argparse
 import json
 from pathlib import Path
+from time import monotonic, sleep
 
 from pydantic import BaseModel, ValidationError
 
 from app.config.logging import configure_events, event
 from app.config.settings import Settings
-from app.models.media import FrameRequest
+from app.models.media import (
+    AudioRequest,
+    FrameRequest,
+    VideoRequest,
+    VoiceRequest,
+    VoiceSettings,
+)
 from app.services.bootstrap import make_studio
 from app.services.library import Library
 from app.storage.local import MAX_REFERENCE_BYTES, LocalStorage
@@ -20,6 +27,22 @@ def display(result):
         raise TypeError(type(value))
 
     print(json.dumps(result, ensure_ascii=False, indent=2, default=serialize))
+
+
+def wait_demo_job(studio, owner, job_id):
+    deadline = monotonic() + 180
+    while monotonic() < deadline:
+        job = studio.jobs.get(owner, job_id)
+        if job.status == "ready":
+            job = studio.jobs.execute(owner, job_id)
+        if job.status == "succeeded":
+            return job
+        if job.status in {"failed", "unknown", "cancelled", "abandoned"}:
+            raise WorkflowError(
+                job.error or f"Запрос завершился со статусом {job.status}"
+            )
+        sleep(0.2)
+    raise WorkflowError("Не удалось дождаться результата демо. Проверьте очередь.")
 
 
 def main():
@@ -42,6 +65,12 @@ def main():
         "library",
         "demo",
         "frame-demo",
+        "production-demo",
+        "production",
+        "jobs",
+        "costs",
+        "worker-drain",
+        "animatic-prepare",
     ):
         commands.add_parser(name)
     commands.add_parser("select").add_argument("id")
@@ -67,6 +96,7 @@ def main():
     prepare.add_argument("number", type=int)
     prepare.add_argument("--variants", type=int, default=1)
     prepare.add_argument("--provider", choices=["mock", "openai", "gemini"])
+    prepare.add_argument("--slot", choices=["start", "end"], default="start")
     prepare.add_argument("--base-version", type=int)
     prepare.add_argument("--instruction", default="")
     for name in ("frame-run", "frame-approve", "frame-job"):
@@ -79,9 +109,33 @@ def main():
     frame_restore = commands.add_parser("frame-restore")
     frame_restore.add_argument("number", type=int)
     frame_restore.add_argument("--version", type=int)
+    frame_restore.add_argument("--slot", choices=["start", "end"], default="start")
     download = commands.add_parser("frame-download")
     download.add_argument("id")
     download.add_argument("file", type=Path)
+    audio = commands.add_parser("audio-prepare")
+    audio.add_argument("--scene", type=int)
+    audio.add_argument("--line", type=int)
+    audio.add_argument("--provider", choices=["mock", "elevenlabs"])
+    video = commands.add_parser("video-prepare")
+    video.add_argument("--scene", type=int)
+    video.add_argument("--provider", choices=["mock", "kling"])
+    video.add_argument("--instruction", default="")
+    video.add_argument("--end-frame", action="store_true")
+    voice = commands.add_parser("voice-set")
+    voice.add_argument("character", choices=["nizya", "mozhna"])
+    voice.add_argument("voice_id")
+    voice.add_argument("--settings", default="{}")
+    voice.add_argument("--confirm", action="store_true", required=True)
+    commands.add_parser("job-confirm").add_argument("ids", nargs="+")
+    for name in ("job-status", "job-cancel", "media-approve"):
+        commands.add_parser(name).add_argument("id")
+    reconcile_job = commands.add_parser("job-reconcile")
+    reconcile_job.add_argument("id")
+    reconcile_job.add_argument("--checked-provider", action="store_true")
+    media_download = commands.add_parser("media-download")
+    media_download.add_argument("id")
+    media_download.add_argument("file", type=Path)
     args = parser.parse_args()
     settings = Settings()
     studio = make_studio(settings)
@@ -143,6 +197,7 @@ def main():
                         variants=args.variants,
                         instruction=args.instruction,
                         base_version=args.base_version,
+                        slot=args.slot,
                     ),
                 )
             case "frame-run":
@@ -156,7 +211,9 @@ def main():
             case "frame-approve":
                 result = studio.frames.approve(owner, args.id)
             case "frame-restore":
-                result = studio.frames.restore(*common, args.number, args.version)
+                result = studio.frames.restore(
+                    *common, args.number, args.version, slot=args.slot
+                )
             case "frame-reconcile":
                 result = studio.frames.close_unknown(owner, args.id)
             case "frame-download":
@@ -164,6 +221,112 @@ def main():
                 with args.file.open("xb") as output:
                     output.write(content)
                 result = {"file": str(args.file)}
+            case "voice-set":
+                result = library.set_voice(
+                    owner,
+                    args.character,
+                    VoiceRequest(
+                        voice_id=args.voice_id,
+                        settings=VoiceSettings.model_validate_json(args.settings),
+                        confirmed=args.confirm,
+                    ),
+                )
+            case "production":
+                result = studio.production.status(*common)
+            case "audio-prepare":
+                result = studio.production.prepare_audio(
+                    *common,
+                    args.scene,
+                    AudioRequest(provider=args.provider, line=args.line),
+                )
+            case "animatic-prepare":
+                result = studio.production.prepare_animatic(*common)
+            case "video-prepare":
+                result = studio.production.prepare_video(
+                    *common,
+                    args.scene,
+                    VideoRequest(
+                        provider=args.provider,
+                        instruction=args.instruction,
+                        use_end_frame=args.end_frame,
+                    ),
+                )
+            case "jobs":
+                result = studio.jobs.list(*common)
+            case "job-confirm":
+                result = studio.jobs.confirm(owner, args.ids)
+            case "job-status":
+                result = studio.jobs.get(owner, args.id)
+            case "job-cancel":
+                result = studio.jobs.cancel(owner, args.id)
+            case "job-reconcile":
+                result = studio.jobs.reconcile(owner, args.id, args.checked_provider)
+            case "worker-drain":
+                if (
+                    settings.agent_mode != "mock"
+                    or settings.image_provider != "mock"
+                    or settings.audio_provider != "mock"
+                    or settings.video_provider != "mock"
+                ):
+                    raise WorkflowError(
+                        "Для ручного тестового запуска используйте mock-конфигурацию."
+                    )
+                result = {"processed": studio.jobs.drain_ready(owner)}
+            case "media-approve":
+                result = studio.production.approve(owner, args.id)
+            case "media-download":
+                content, _ = studio.production.file(owner, args.id)
+                with args.file.open("xb") as output:
+                    output.write(content)
+                result = {"file": str(args.file)}
+            case "production-demo":
+                if any(
+                    mode != "mock"
+                    for mode in (
+                        settings.agent_mode,
+                        settings.image_provider,
+                        settings.audio_provider,
+                        settings.video_provider,
+                    )
+                ):
+                    raise WorkflowError(
+                        "Демо производства доступно только в mock-режиме."
+                    )
+                project = studio.create_project(owner, "Демо озвучки и видео")
+                common = (owner, project.id)
+                studio.submit_idea(*common, "Низя объясняет Можне новую ситуацию")
+                studio.approve_stage(*common, "concept", 1)
+                board = studio.generate_storyboard(*common).storyboard
+                studio.approve_stage(*common, "script", board.version)
+                frame_jobs = [
+                    studio.frames.prepare(*common, scene.number, FrameRequest())[0]
+                    for scene in board.scenes
+                ]
+                studio.jobs.confirm(owner, [job.id for job in frame_jobs])
+                for job in frame_jobs:
+                    completed = wait_demo_job(studio, owner, job.id)
+                    studio.frames.approve(owner, completed.version_id)
+                audio_jobs = studio.production.prepare_audio(*common)
+                if audio_jobs:
+                    studio.jobs.confirm(owner, [job.id for job in audio_jobs])
+                for job in audio_jobs:
+                    completed = wait_demo_job(studio, owner, job.id)
+                    studio.production.approve(owner, completed.version_id)
+                animatic_job = studio.production.prepare_animatic(*common)
+                studio.jobs.confirm(owner, [animatic_job.id])
+                animatic = wait_demo_job(studio, owner, animatic_job.id)
+                studio.production.approve(owner, animatic.version_id)
+                video_jobs = studio.production.prepare_video(*common)
+                studio.jobs.confirm(owner, [job.id for job in video_jobs])
+                for job in video_jobs:
+                    completed = wait_demo_job(studio, owner, job.id)
+                    studio.production.approve(owner, completed.version_id)
+                result = {
+                    "project": studio.get_project_status(*common),
+                    "production": studio.production.status(*common),
+                    "animatic_id": animatic.version_id,
+                    "costs": studio.budget.costs(*common),
+                }
             case "frame-demo":
                 if settings.agent_mode != "mock" or settings.image_provider != "mock":
                     raise WorkflowError(

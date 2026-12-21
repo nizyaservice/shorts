@@ -34,6 +34,24 @@ class Settings(BaseSettings):
     image_max_references: int = Field(default=6, ge=1, le=12)
     image_timeout_seconds: int = Field(default=240, ge=10, le=600)
 
+    audio_provider: Literal["mock", "elevenlabs"] = "mock"
+    elevenlabs_api_key: SecretStr = SecretStr("")
+    elevenlabs_model: str = ""
+    elevenlabs_estimate_cents_per_1000_chars: int = Field(default=0, ge=0)
+    video_provider: Literal["mock", "kling"] = "mock"
+    kling_api_key: SecretStr = SecretStr("")
+    kling_model: str = ""
+    kling_resolution: Literal["720p", "1080p"] = "1080p"
+    kling_estimate_cents_per_second: int = Field(default=0, ge=0)
+    project_budget_cents: int | None = Field(default=None, ge=0)
+    monthly_budget_cents: int | None = Field(default=None, ge=0)
+    openai_text_estimate_cents: int = Field(default=0, ge=0)
+    worker_concurrency: int = Field(default=2, ge=1, le=4)
+    worker_poll_seconds: int = Field(default=10, ge=1, le=120)
+    worker_max_poll_attempts: int = Field(default=180, ge=1, le=1000)
+    worker_max_mock_attempts: int = Field(default=2, ge=1, le=3)
+    media_timeout_seconds: int = Field(default=240, ge=10, le=600)
+
     @model_validator(mode="after")
     def validate_provider(self):
         if self.agent_mode == "openai" and not (

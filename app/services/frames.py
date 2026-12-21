@@ -4,7 +4,7 @@ from io import BytesIO
 from uuid import uuid4
 
 from PIL import Image
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 
 from app.config.logging import event
 from app.config.settings import Settings
@@ -13,7 +13,6 @@ from app.models.db import (
     AssetApproval,
     AssetVersion,
     BrandProfile,
-    BudgetLock,
     Character,
     CharacterReference,
     GenerationJob,
@@ -26,19 +25,25 @@ from app.models.media import (
     FrameRequest,
     FrameStatus,
     FrameVersionView,
-    ImageCosts,
     JobView,
     SceneFrames,
 )
 from app.models.schemas import SceneContent
 from app.providers.images.base import ImageInput, ImageProviderError
 from app.providers.images.factory import image_config, make_image_provider
+from app.services.budget import (
+    check_budget,
+    image_costs,
+    lock_budget,
+    reserve_job,
+    settle_job,
+)
 from app.storage.local import Storage, preview_jpeg
 from app.workflow.engine import Conflict, NotFound, Stage, WorkflowError, transition
 from app.workflow.media import (
     approved_asset_version,
     invalidate_dependents,
-    keyframes_ready,
+    production_stage,
 )
 
 
@@ -51,14 +56,7 @@ class Frames:
         self.provider_factory = lambda provider: make_image_provider(settings, provider)
 
     def _lock(self, session):
-        # Serializes claims and budget accounting across API and bot processes.
-        result = session.execute(
-            update(BudgetLock).where(BudgetLock.id == 1).values(id=1)
-        )
-        if result.rowcount != 1:
-            raise WorkflowError(
-                "Не инициализирована блокировка бюджета. Проверьте миграции."
-            )
+        lock_budget(session)
 
     def _project(self, session, owner, project_id, *, locked=False):
         project = self.studio._project(session, owner, project_id)
@@ -81,9 +79,12 @@ class Frames:
             raise NotFound("Сцена не найдена.")
         return version
 
-    def _asset(self, session, scene_id):
+    def _asset(self, session, scene_id, slot="start"):
         return session.scalar(
-            select(Asset).where(Asset.scene_id == scene_id, Asset.kind == "keyframe")
+            select(Asset).where(
+                Asset.scene_id == scene_id,
+                Asset.kind == ("keyframe_end" if slot == "end" else "keyframe"),
+            )
         )
 
     def _job(self, session, owner, job_id):
@@ -101,37 +102,17 @@ class Frames:
         return JobView(
             id=job.id,
             scene_number=scene.number,
+            asset_kind=session.get(Asset, job.asset_id).kind,
             version_id=version_id,
             **{
                 key: getattr(job, key)
                 for key in JobView.model_fields
-                if key not in {"scene_number", "version_id", "id"}
+                if key not in {"scene_number", "asset_kind", "version_id", "id"}
             },
         )
 
     def _costs(self, session, project_id):
-        month = datetime.now(UTC).replace(
-            day=1, hour=0, minute=0, second=0, microsecond=0
-        )
-        # Unknown or abandoned paid requests retain the estimate; it is a conservative reservation.
-        amount = func.coalesce(GenerationJob.actual_cents, GenerationJob.estimate_cents)
-        project_total = session.scalar(
-            select(func.coalesce(func.sum(amount), 0)).where(
-                GenerationJob.project_id == project_id,
-                GenerationJob.started_at.is_not(None),
-            )
-        )
-        month_total = session.scalar(
-            select(func.coalesce(func.sum(amount), 0)).where(
-                GenerationJob.started_at >= month
-            )
-        )
-        return ImageCosts(
-            project_reserved_cents=project_total,
-            month_reserved_cents=month_total,
-            project_budget_cents=self.settings.image_project_budget_cents,
-            monthly_budget_cents=self.settings.image_monthly_budget_cents,
-        )
+        return image_costs(session, self.settings, project_id)
 
     def costs(self, owner, project_id=None):
         with self.sessions() as session:
@@ -139,16 +120,7 @@ class Frames:
             return self._costs(session, project.id)
 
     def _check_budget(self, session, project_id, cents):
-        if not cents:
-            return
-        costs = self._costs(session, project_id)
-        if (
-            costs.project_reserved_cents + cents > costs.project_budget_cents
-            or costs.month_reserved_cents + cents > costs.monthly_budget_cents
-        ):
-            raise WorkflowError(
-                "Оценка генерации превышает бюджет проекта или месячный лимит изображений."
-            )
+        check_budget(session, self.settings, project_id, "image", cents)
 
     def _prompt(
         self,
@@ -222,6 +194,10 @@ class Frames:
             parts.append(
                 "Входное изображение 1 — кадр для редактирования. Сохрани композицию и все детали, не затронутые правкой режиссёра."
             )
+        if request.slot == "end":
+            parts.append(
+                "Покажи состояние персонажей и камеры в конце действия этой сцены."
+            )
         if request.instruction:
             parts.append(f"Локальная правка режиссёра: {request.instruction}")
         prompt = "\n".join(parts)
@@ -250,10 +226,12 @@ class Frames:
             self._check_budget(
                 session, project.id, config.estimate_cents * request.variants
             )
-            asset = self._asset(session, source.scene_id)
+            asset = self._asset(session, source.scene_id, request.slot)
             if asset is None:
                 asset = Asset(
-                    project_id=project.id, scene_id=source.scene_id, kind="keyframe"
+                    project_id=project.id,
+                    scene_id=source.scene_id,
+                    kind="keyframe_end" if request.slot == "end" else "keyframe",
                 )
                 session.add(asset)
                 session.flush()
@@ -291,6 +269,9 @@ class Frames:
                 )
                 for _ in range(request.variants)
             ]
+            batch_id = uuid4().hex
+            for job in jobs:
+                job.batch_id = batch_id
             session.add_all(jobs)
             session.flush()
             return [self._job_view(session, job) for job in jobs]
@@ -328,9 +309,11 @@ class Frames:
         with self.sessions.begin() as session:
             self._lock(session)
             job = self._job(session, owner, job_id)
+            if job.operation not in {"generate", "edit"}:
+                raise WorkflowError("Это не запрос генерации изображения.")
             if job.status == "succeeded":
                 return self._job_view(session, job)
-            if job.status != "queued":
+            if job.status not in {"queued", "ready"}:
                 raise Conflict(
                     "Запрос уже запускался. Повторный платный вызов для этого ID запрещён."
                 )
@@ -362,7 +345,7 @@ class Frames:
                     raise Conflict(
                         "По сцене есть незавершённый или неоднозначный платный запрос. Сначала проверьте его статус."
                     )
-            self._check_budget(session, project.id, job.estimate_cents)
+            reserve_job(session, self.settings, job, "image")
             provider = self.provider_factory(job.provider)
             inputs = self._inputs(session, owner, job)
             if project.stage == Stage.SCRIPT_APPROVED:
@@ -370,8 +353,11 @@ class Frames:
                     project.stage, "generate_keyframe", project.paused
                 )
             job.status = "running"
-            job.started_at = datetime.now(UTC)
-            job.attempts = 1
+            job.started_at = job.started_at or datetime.now(UTC)
+            job.confirmed_at = job.confirmed_at or job.started_at
+            job.lease_until = datetime.now(UTC) + timedelta(minutes=15)
+            job.attempts += 1
+            job.lease_token = uuid4().hex
             scene_number = session.get(Scene, asset.scene_id).number
             session.flush()
         external_id = None
@@ -404,6 +390,7 @@ class Frames:
                         asset_id=current.asset_id,
                         version=version,
                         epoch=current.epoch,
+                        invalidated=current.cancel_requested,
                         source_scene_version_id=current.source_scene_version_id,
                         job_id=current.id,
                         parent_version_id=current.base_version_id,
@@ -413,11 +400,17 @@ class Frames:
                         height=height,
                     )
                 )
-                current.status = "succeeded"
+                if current.lease_token != job.lease_token:
+                    raise Conflict("Срок выполнения запроса истёк.")
+                current.status = (
+                    "cancelled" if current.cancel_requested else "succeeded"
+                )
+                current.lease_until = None
+                current.lease_token = None
                 current.external_request_id = external_id
                 current.finished_at = datetime.now(UTC)
                 if current.provider == "mock":
-                    current.actual_cents = 0
+                    settle_job(session, current, actual=0)
                 session.flush()
                 return self._job_view(session, current)
         # Any failure after claiming a paid request has to preserve its reservation.
@@ -434,11 +427,18 @@ class Frames:
                 self._lock(session)
                 current = self._job(session, owner, job_id)
                 # A database commit may have succeeded despite a lost response. Keep its file.
-                if current.status == "succeeded":
+                if session.scalar(
+                    select(AssetVersion.id).where(AssetVersion.job_id == current.id)
+                ):
                     return self._job_view(session, current)
                 if key:
                     self.storage.delete(key)
-                if current.status == "running":
+                if (
+                    current.status == "running"
+                    and current.lease_token == job.lease_token
+                ):
+                    current.lease_until = None
+                    current.lease_token = None
                     current.status = (
                         "unknown"
                         if uncertain and current.provider != "mock"
@@ -454,7 +454,10 @@ class Frames:
             project = self._project(session, owner, project_id)
             jobs = session.scalars(
                 select(GenerationJob)
-                .where(GenerationJob.project_id == project.id)
+                .where(
+                    GenerationJob.project_id == project.id,
+                    GenerationJob.operation.in_(["generate", "edit"]),
+                )
                 .order_by(GenerationJob.created_at, GenerationJob.id)
             ).all()
             return [self._job_view(session, job) for job in jobs]
@@ -464,6 +467,10 @@ class Frames:
         with self.sessions.begin() as session:
             self._lock(session)
             job = self._job(session, owner, job_id)
+            if job.operation not in {"generate", "edit"}:
+                raise WorkflowError(
+                    "Используйте общее действие reconciliation для запроса медиаматериала."
+                )
             if job.status == "running":
                 started = job.started_at.replace(tzinfo=UTC)
                 if datetime.now(UTC) - started < timedelta(minutes=15):
@@ -493,6 +500,7 @@ class Frames:
             id=version.id,
             project_id=asset.project_id,
             version=version.version,
+            slot="end" if asset.kind == "keyframe_end" else "start",
             scene_number=number,
             provider=job.provider,
             model=job.model,
@@ -525,10 +533,29 @@ class Frames:
                     if asset
                     else []
                 )
+                end_asset = self._asset(session, scene.scene_id, "end")
+                end_versions = (
+                    session.scalars(
+                        select(AssetVersion)
+                        .where(AssetVersion.asset_id == end_asset.id)
+                        .order_by(AssetVersion.version)
+                    ).all()
+                    if end_asset
+                    else []
+                )
                 result.append(
                     SceneFrames(
                         scene_number=scene.number,
                         approved_version=asset.approved_version if asset else None,
+                        end_approved_version=end_asset.approved_version
+                        if end_asset
+                        else None,
+                        end_versions=[
+                            self._version_view(
+                                session, end_asset, version, scene.number
+                            )
+                            for version in end_versions
+                        ],
                         versions=[
                             self._version_view(session, asset, version, scene.number)
                             for version in versions
@@ -546,7 +573,7 @@ class Frames:
         if version is None:
             raise NotFound("Кадр не найден.")
         asset = session.get(Asset, version.asset_id)
-        if asset.kind != "keyframe":
+        if asset.kind not in {"keyframe", "keyframe_end"}:
             raise NotFound("Кадр не найден.")
         project = self._project(session, owner, asset.project_id)
         return project, asset, version
@@ -573,17 +600,9 @@ class Frames:
                     AssetApproval(asset_version_id=version.id, approved_by=owner)
                 )
                 project.row_version += 1
-            project.stage = transition(
-                project.stage, "approve_keyframe", project.paused
-            )
             board = self.studio._storyboard(session, project)
             session.flush()
-            if keyframes_ready(
-                session, project.id, {scene.scene_id for scene in board.scenes}
-            ):
-                project.stage = transition(
-                    project.stage, "approve_keyframes", project.paused
-                )
+            project.stage = production_stage(session, project, board)
             scene = session.get(Scene, asset.scene_id)
             session.flush()
             return self._version_view(session, asset, version, scene.number)
@@ -605,14 +624,16 @@ class Frames:
         with self.sessions() as session:
             return self._job_view(session, self._job(session, owner, job_id))
 
-    def restore(self, owner, project_id, number, version=None, expected=None):
+    def restore(
+        self, owner, project_id, number, version=None, expected=None, slot="start"
+    ):
         with self.sessions() as session:
             project = self._project(session, owner, project_id)
             if expected is not None and project.row_version != expected:
                 raise Conflict("Проект изменился. Обновите статус.")
             snapshot = project.row_version
             scene = self._scene(session, project, number)
-            asset = self._asset(session, scene.scene_id)
+            asset = self._asset(session, scene.scene_id, slot)
             if asset is None:
                 raise NotFound("Для сцены ещё нет кадров.")
             query = select(AssetVersion).where(

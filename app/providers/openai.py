@@ -28,8 +28,14 @@ class OpenAIProvider:
         )
         self.model = settings.openai_model
         self.max_tokens = settings.openai_max_output_tokens
+        self.budget = None
 
     def _parse(self, schema: type[T], task: str, data: dict) -> T:
+        record = (
+            self.budget.reserve_text(data["context"]["project"]["id"], schema.__name__)
+            if self.budget
+            else None
+        )
         try:
             response = self.client.responses.parse(
                 model=self.model,
@@ -45,6 +51,8 @@ class OpenAIProvider:
             raise WorkflowError(
                 "OpenAI не вернул результат. Автоматический повтор отключён."
             ) from exc
+        if record and response.usage:
+            self.budget.text_usage(record, response.usage.model_dump(mode="json"))
         if response.status != "completed" or response.output_parsed is None:
             raise WorkflowError(
                 "OpenAI не вернул завершённый структурированный результат."
@@ -81,6 +89,6 @@ class OpenAIProvider:
     def interpret(self, text: str, context: dict) -> Intent:
         return self._parse(
             Intent,
-            "Классифицируй намерение пользователя в текущем проекте. approve только при явном утверждении, next при явном продолжении, restore для указанной сцены. Для ключевого кадра используй generate_frame (новый вариант), edit_frame (правка изображения с номером сцены и по возможности версией), restore_frame (вернуться к варианту кадра), approve_frame (явное утверждение кадра с номером сцены и явно указанной пользователем точной версией; при неопределённости clarify), frames (просмотр кадров). Для правки сценария используй revise_scene. Если несколько сцен или глобальные правила — clarify. Не реализуй правку здесь.",
+            "Классифицируй намерение пользователя в текущем проекте. approve только при явном утверждении, next при явном продолжении, restore для указанной сцены. Для ключевого кадра используй generate_frame (новый вариант), edit_frame (правка изображения с номером сцены и по возможности версией), restore_frame (вернуться к варианту кадра), approve_frame (явное утверждение кадра с номером сцены и явно указанной пользователем точной версией; при неопределённости clarify), frames (просмотр кадров). Для озвучки используй generate_audio, для чернового монтажа generate_animatic, для генерации или правки видеофрагмента generate_video (номер сцены при точечной правке), для статуса медиаматериалов production. Для правки сценария используй revise_scene. Если несколько сцен или глобальные правила — clarify. Не реализуй правку здесь.",
             {"text": text, "context": context},
         )

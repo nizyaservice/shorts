@@ -20,6 +20,19 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     restart: unless-stopped
+  worker:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - studio-data:/studio/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: ["python", "-m", "app.workers.main"]
+    restart: unless-stopped
+    stop_grace_period: 15m
   bot:
     build: .
     profiles: [telegram]
