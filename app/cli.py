@@ -2,10 +2,11 @@ import argparse
 import json
 from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.config.logging import configure_events, event
 from app.config.settings import Settings
+from app.models.media import FrameRequest
 from app.services.bootstrap import make_studio
 from app.services.library import Library
 from app.storage.local import MAX_REFERENCE_BYTES, LocalStorage
@@ -40,6 +41,7 @@ def main():
         "resume",
         "library",
         "demo",
+        "frame-demo",
     ):
         commands.add_parser(name)
     commands.add_parser("select").add_argument("id")
@@ -59,6 +61,27 @@ def main():
     reference.add_argument("character", choices=["nizya", "mozhna"])
     reference.add_argument("file", type=Path)
     commands.add_parser("approve-reference").add_argument("id")
+    frames = commands.add_parser("frames")
+    frames.add_argument("--scene", type=int)
+    prepare = commands.add_parser("frame-prepare")
+    prepare.add_argument("number", type=int)
+    prepare.add_argument("--variants", type=int, default=1)
+    prepare.add_argument("--provider", choices=["mock", "openai", "gemini"])
+    prepare.add_argument("--base-version", type=int)
+    prepare.add_argument("--instruction", default="")
+    for name in ("frame-run", "frame-approve", "frame-job"):
+        commands.add_parser(name).add_argument("id")
+    commands.add_parser("frame-jobs")
+    commands.add_parser("image-costs")
+    reconcile = commands.add_parser("frame-reconcile")
+    reconcile.add_argument("id")
+    reconcile.add_argument("--checked-provider", action="store_true", required=True)
+    frame_restore = commands.add_parser("frame-restore")
+    frame_restore.add_argument("number", type=int)
+    frame_restore.add_argument("--version", type=int)
+    download = commands.add_parser("frame-download")
+    download.add_argument("id")
+    download.add_argument("file", type=Path)
     args = parser.parse_args()
     settings = Settings()
     studio = make_studio(settings)
@@ -109,6 +132,84 @@ def main():
             case "approve-reference":
                 library.approve_reference(owner, args.id)
                 result = {"approved": args.id}
+            case "frames":
+                result = studio.frames.status(*common, args.scene)
+            case "frame-prepare":
+                result = studio.frames.prepare(
+                    *common,
+                    args.number,
+                    FrameRequest(
+                        provider=args.provider,
+                        variants=args.variants,
+                        instruction=args.instruction,
+                        base_version=args.base_version,
+                    ),
+                )
+            case "frame-run":
+                result = studio.frames.run(owner, args.id)
+            case "frame-job":
+                result = studio.frames.get_job(owner, args.id)
+            case "frame-jobs":
+                result = studio.frames.jobs(*common)
+            case "image-costs":
+                result = studio.frames.costs(*common)
+            case "frame-approve":
+                result = studio.frames.approve(owner, args.id)
+            case "frame-restore":
+                result = studio.frames.restore(*common, args.number, args.version)
+            case "frame-reconcile":
+                result = studio.frames.close_unknown(owner, args.id)
+            case "frame-download":
+                content = studio.frames.file(owner, args.id)
+                with args.file.open("xb") as output:
+                    output.write(content)
+                result = {"file": str(args.file)}
+            case "frame-demo":
+                if settings.agent_mode != "mock" or settings.image_provider != "mock":
+                    raise WorkflowError(
+                        "Демо кадров доступно только в mock-режиме агента и изображений."
+                    )
+                project = studio.create_project(owner, "Демо ключевых кадров")
+                common = (owner, project.id)
+                studio.submit_idea(
+                    *common, "Низя и Можна попадают в неожиданную ситуацию"
+                )
+                studio.approve_stage(*common, "concept", 1)
+                board = studio.generate_storyboard(*common).storyboard
+                studio.approve_stage(*common, "script", board.version)
+                for scene in board.scenes:
+                    jobs = studio.frames.prepare(
+                        *common,
+                        scene.number,
+                        FrameRequest(variants=2 if scene.number == 3 else 1),
+                    )
+                    completed = [studio.frames.run(owner, job.id) for job in jobs]
+                    studio.frames.approve(owner, completed[0].version_id)
+                edited_job = studio.frames.prepare(
+                    *common,
+                    3,
+                    FrameRequest(
+                        base_version=1, instruction="Сделай выражение лица удивлённым"
+                    ),
+                )[0]
+                edited = studio.frames.run(owner, edited_job.id)
+                studio.frames.approve(owner, edited.version_id)
+                restored = studio.frames.restore(*common, 3)
+                studio.revise_scene(*common, 3, "Камера ближе")
+                studio.approve_stage(*common, "script", 2)
+                regenerated_job = studio.frames.prepare(*common, 3, FrameRequest())[0]
+                regenerated = studio.frames.run(owner, regenerated_job.id)
+                studio.frames.approve(owner, regenerated.version_id)
+                status = studio.frames.status(*common)
+                result = {
+                    "project": studio.get_project_status(*common),
+                    "approved_scenes": sum(
+                        item.approved_version is not None for item in status.scenes
+                    ),
+                    "restored_version": restored.version,
+                    "revised_scene": status.scenes[2],
+                    "costs": studio.frames.costs(*common),
+                }
             case "demo":
                 if settings.agent_mode != "mock":
                     raise WorkflowError("Демо доступно только в mock-режиме.")
@@ -134,7 +235,7 @@ def main():
                 }
         display(result)
         event("cli_command_completed", command=args.command)
-    except (WorkflowError, OSError) as exc:
+    except (WorkflowError, OSError, ValidationError) as exc:
         event(
             "cli_command_rejected", command=args.command, error_type=type(exc).__name__
         )

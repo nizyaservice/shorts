@@ -5,6 +5,8 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from app.models.db import (
     Approval,
+    Asset,
+    AssetVersion,
     ConceptVersion,
     Dialogue,
     Project,
@@ -16,6 +18,7 @@ from app.models.db import (
     UserMessage,
     UserProfile,
 )
+from app.models.media import FrameChatResult, FrameRequest
 from app.models.schemas import (
     ChatResult,
     Concept,
@@ -29,6 +32,7 @@ from app.providers.creative import CreativeProvider
 from app.services.library import ensure_library, library_context
 from app.workflow.dependencies import invalidated_by
 from app.workflow.engine import Conflict, NotFound, Stage, WorkflowError, transition
+from app.workflow.media import invalidate_scene_assets, keyframes_ready
 
 
 def project_view(project: Project) -> ProjectView:
@@ -192,7 +196,32 @@ class Studio:
         ).all()
         context["recent_messages"] = [message.text for message in reversed(messages)]
         if project.storyboard_version:
-            context["storyboard"] = self._storyboard(session, project).model_dump()
+            storyboard = self._storyboard(session, project)
+            context["storyboard"] = storyboard.model_dump()
+            assets = session.scalars(
+                select(Asset).where(
+                    Asset.project_id == project.id, Asset.kind == "keyframe"
+                )
+            ).all()
+            numbers = {scene.scene_id: scene.number for scene in storyboard.scenes}
+            context["keyframes"] = [
+                {
+                    "scene_number": numbers[asset.scene_id],
+                    "approved_version": asset.approved_version,
+                    "current_versions": list(
+                        session.scalars(
+                            select(AssetVersion.version)
+                            .where(
+                                AssetVersion.asset_id == asset.id,
+                                AssetVersion.epoch == asset.epoch,
+                                AssetVersion.invalidated.is_(False),
+                            )
+                            .order_by(AssetVersion.version)
+                        )
+                    ),
+                }
+                for asset in assets
+            ]
         return context
 
     def _snapshot(self, owner, project_id, action=None, expected=None):
@@ -278,10 +307,19 @@ class Studio:
             )
             self._message(session, project, message)
             session.flush()
+            if stage == "script":
+                board = self._storyboard(session, project)
+                if keyframes_ready(
+                    session, project.id, {scene.scene_id for scene in board.scenes}
+                ):
+                    project.stage = transition(
+                        project.stage, "approve_keyframes", project.paused
+                    )
+                    session.flush()
             text = (
                 "Концепция утверждена. Можно создать сценарий."
                 if stage == "concept"
-                else "Сценарий утверждён. Итерация 1 завершена."
+                else "Сценарий утверждён. Можно работать с ключевыми кадрами."
             )
             return ChatResult(message=text, project=project_view(project))
 
@@ -460,6 +498,7 @@ class Studio:
                     invalidated=invalidated,
                 )
             )
+            invalidate_scene_assets(session, project.id, scene.scene_id, invalidated)
             self._message(session, project, instruction)
             session.flush()
             return ChatResult(
@@ -567,7 +606,9 @@ class Studio:
                 ],
             }
 
-    def chat(self, owner: int, project_id: str | None, text: str) -> ChatResult:
+    def chat(
+        self, owner: int, project_id: str | None, text: str
+    ) -> ChatResult | FrameChatResult:
         text = checked_text(text)
         snapshot, context = self._snapshot(owner, project_id)
         args = (owner, snapshot.id)
@@ -613,6 +654,82 @@ class Studio:
             return self.restore_scene(
                 *args, intent.scene_number, intent.version, expected=expected
             )
+        if intent.action in {
+            "generate_frame",
+            "edit_frame",
+            "restore_frame",
+            "approve_frame",
+            "frames",
+        }:
+            if intent.action == "frames":
+                return FrameChatResult(
+                    message="Ключевые кадры",
+                    project=snapshot,
+                    frames=self.frames.status(*args, intent.scene_number),
+                )
+            if not intent.scene_number:
+                return ChatResult(message="Укажите номер сцены.", project=snapshot)
+            number = intent.scene_number
+            if intent.action == "restore_frame":
+                version = self.frames.restore(
+                    *args, number, intent.version, expected=expected
+                )
+                return FrameChatResult(
+                    message="Вариант кадра восстановлен и утверждён.",
+                    project=self.get_project_status(*args),
+                    frame=version,
+                )
+            current = self.frames.status(*args, number).scenes[0]
+            if intent.action == "approve_frame":
+                version = next(
+                    (
+                        item
+                        for item in current.versions
+                        if item.version == intent.version
+                    ),
+                    None,
+                )
+                if version is None:
+                    return ChatResult(
+                        message="Укажите точную версию кадра для согласования.",
+                        project=snapshot,
+                    )
+                version = self.frames.approve(owner, version.id, expected=expected)
+                return FrameChatResult(
+                    message="Кадр утверждён.",
+                    project=self.get_project_status(*args),
+                    frame=version,
+                )
+            base = None
+            if intent.action == "edit_frame":
+                base = (
+                    intent.version
+                    or current.approved_version
+                    or next(
+                        (
+                            item.version
+                            for item in reversed(current.versions)
+                            if item.current
+                        ),
+                        None,
+                    )
+                )
+                if base is None:
+                    return ChatResult(
+                        message="Сначала создайте ключевой кадр сцены.",
+                        project=snapshot,
+                    )
+            jobs = self.frames.prepare(
+                *args,
+                number,
+                FrameRequest(instruction=intent.instruction or text, base_version=base),
+                expected=expected,
+            )
+            return FrameChatResult(
+                message="Запросы кадров подготовлены. Подтвердите запуск.",
+                project=self.get_project_status(*args),
+                jobs=jobs,
+            )
         if intent.action == "approve":
             if snapshot.stage == Stage.CONCEPT_REVIEW:
                 return self.approve_stage(
@@ -632,6 +749,16 @@ class Studio:
                 )
             raise WorkflowError("На текущем этапе нет материала для согласования.")
         if intent.action == "next":
+            if snapshot.stage in {
+                Stage.SCRIPT_APPROVED,
+                Stage.KEYFRAMES_REVIEW,
+                Stage.KEYFRAMES_APPROVED,
+            }:
+                return FrameChatResult(
+                    message="Выберите сцены для генерации и согласования ключевых кадров.",
+                    project=snapshot,
+                    frames=self.frames.status(*args),
+                )
             return self.generate_storyboard(*args, expected=expected)
         if intent.action == "status":
             return ChatResult(message=f"Этап: {snapshot.stage}", project=snapshot)

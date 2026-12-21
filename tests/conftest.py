@@ -17,6 +17,7 @@ def settings(tmp_path):
     return Settings(
         _env_file=None,
         agent_mode="mock",
+        image_provider="mock",
         database_url=url,
         data_dir=tmp_path,
         api_user_tokens={11: "a" * 32, 22: "b" * 32},

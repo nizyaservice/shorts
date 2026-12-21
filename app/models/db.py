@@ -12,6 +12,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -181,3 +182,94 @@ class UserMessage(Base):
     user_id: Mapped[int] = mapped_column(BigInteger)
     text: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Asset(Base):
+    __tablename__ = "assets"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    scene_id: Mapped[str] = mapped_column(ForeignKey("scenes.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(30))
+    epoch: Mapped[int] = mapped_column(Integer, default=1)
+    approved_version: Mapped[int | None] = mapped_column(Integer)
+    __table_args__ = (UniqueConstraint("scene_id", "kind"),)
+
+
+class GenerationJob(Base):
+    __tablename__ = "generation_jobs"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    asset_id: Mapped[str] = mapped_column(ForeignKey("assets.id"), index=True)
+    source_scene_version_id: Mapped[str] = mapped_column(
+        ForeignKey("scene_versions.id")
+    )
+    epoch: Mapped[int] = mapped_column(Integer)
+    operation: Mapped[str] = mapped_column(String(30))
+    provider: Mapped[str] = mapped_column(String(30))
+    model: Mapped[str] = mapped_column(String(200))
+    parameters: Mapped[dict] = mapped_column(JSON)
+    prompt: Mapped[str] = mapped_column(Text)
+    reference_ids: Mapped[list] = mapped_column(JSON)
+    base_version_id: Mapped[str | None] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(30), default="queued")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    estimate_cents: Mapped[int] = mapped_column(Integer, default=0)
+    actual_cents: Mapped[int | None] = mapped_column(Integer)
+    external_request_id: Mapped[str | None] = mapped_column(String(300))
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AssetVersion(Base):
+    __tablename__ = "asset_versions"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    asset_id: Mapped[str] = mapped_column(ForeignKey("assets.id"), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    epoch: Mapped[int] = mapped_column(Integer)
+    invalidated: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false()
+    )
+    source_scene_version_id: Mapped[str] = mapped_column(
+        ForeignKey("scene_versions.id")
+    )
+    job_id: Mapped[str | None] = mapped_column(
+        ForeignKey("generation_jobs.id"), unique=True
+    )
+    parent_version_id: Mapped[str | None] = mapped_column(
+        ForeignKey("asset_versions.id")
+    )
+    storage_key: Mapped[str] = mapped_column(String(500), unique=True)
+    mime_type: Mapped[str] = mapped_column(String(100))
+    width: Mapped[int | None] = mapped_column(Integer)
+    height: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    __table_args__ = (UniqueConstraint("asset_id", "version"),)
+
+
+class AssetApproval(Base):
+    __tablename__ = "asset_approvals"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    asset_version_id: Mapped[str] = mapped_column(
+        ForeignKey("asset_versions.id"), index=True
+    )
+    approved_by: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class AssetDependency(Base):
+    __tablename__ = "asset_dependencies"
+    upstream_version_id: Mapped[str] = mapped_column(
+        ForeignKey("asset_versions.id"), primary_key=True
+    )
+    downstream_version_id: Mapped[str] = mapped_column(
+        ForeignKey("asset_versions.id"), primary_key=True
+    )
+
+
+class BudgetLock(Base):
+    """One transactional lock for checking and reserving the shared budget."""
+
+    __tablename__ = "budget_lock"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)

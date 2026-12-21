@@ -1,12 +1,13 @@
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import Field
 
 from app.config.logging import configure_events, event
 from app.config.settings import Settings
+from app.models.media import FrameRequest
 from app.models.schemas import Schema
 from app.security.auth import api_owner
 from app.services.bootstrap import make_studio
@@ -26,6 +27,10 @@ class ApprovalRequest(Schema):
     version: int = Field(gt=0)
 
 
+class ReconcileRequest(Schema):
+    checked_provider: bool
+
+
 class RestoreRequest(Schema):
     version: int | None = Field(default=None, gt=0)
 
@@ -34,7 +39,7 @@ def create_app(settings: Settings | None = None, studio=None) -> FastAPI:
     settings = settings or Settings()
     studio = studio or make_studio(settings)
     configure_events()
-    app = FastAPI(title="Nizya Studio", version="0.1.0")
+    app = FastAPI(title="Nizya Studio", version="0.2.0")
     bearer = HTTPBearer(auto_error=False)
 
     def owner(
@@ -131,6 +136,59 @@ def create_app(settings: Settings | None = None, studio=None) -> FastAPI:
     @app.post("/projects/{project_id}/resume")
     def resume(project_id: str, user: int = Depends(owner)):
         return studio.pause(user, project_id, False)
+
+    @app.get("/projects/{project_id}/frames")
+    def frames(project_id: str, scene: int | None = None, user: int = Depends(owner)):
+        return studio.frames.status(user, project_id, scene)
+
+    @app.post("/projects/{project_id}/scenes/{number}/frame-jobs", status_code=201)
+    def prepare_frames(
+        project_id: str, number: int, body: FrameRequest, user: int = Depends(owner)
+    ):
+        return studio.frames.prepare(user, project_id, number, body)
+
+    @app.get("/projects/{project_id}/frame-jobs")
+    def frame_jobs(project_id: str, user: int = Depends(owner)):
+        return studio.frames.jobs(user, project_id)
+
+    @app.get("/frame-jobs/{job_id}")
+    def frame_job(job_id: str, user: int = Depends(owner)):
+        return studio.frames.get_job(user, job_id)
+
+    @app.post("/frame-jobs/{job_id}/run")
+    def run_frame(job_id: str, user: int = Depends(owner)):
+        return studio.frames.run(user, job_id)
+
+    @app.post("/frame-jobs/{job_id}/reconcile")
+    def reconcile_frame(
+        job_id: str, body: ReconcileRequest, user: int = Depends(owner)
+    ):
+        if not body.checked_provider:
+            raise WorkflowError("Подтвердите проверку запроса у провайдера.")
+        return studio.frames.close_unknown(user, job_id)
+
+    @app.get("/frames/{version_id}")
+    def frame(version_id: str, user: int = Depends(owner)):
+        return studio.frames.get_version(user, version_id)
+
+    @app.get("/frames/{version_id}/file")
+    def frame_file(version_id: str, preview: bool = False, user: int = Depends(owner)):
+        content = studio.frames.file(user, version_id, preview=preview)
+        return Response(content, media_type="image/jpeg" if preview else "image/png")
+
+    @app.post("/frames/{version_id}/approve")
+    def approve_frame(version_id: str, user: int = Depends(owner)):
+        return studio.frames.approve(user, version_id)
+
+    @app.post("/projects/{project_id}/scenes/{number}/frames/restore")
+    def restore_frame(
+        project_id: str, number: int, body: RestoreRequest, user: int = Depends(owner)
+    ):
+        return studio.frames.restore(user, project_id, number, body.version)
+
+    @app.get("/projects/{project_id}/image-costs")
+    def image_costs(project_id: str, user: int = Depends(owner)):
+        return studio.frames.costs(user, project_id)
 
     return app
 

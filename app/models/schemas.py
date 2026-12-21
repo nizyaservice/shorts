@@ -54,6 +54,11 @@ class Intent(Schema):
         "restore",
         "status",
         "clarify",
+        "generate_frame",
+        "edit_frame",
+        "restore_frame",
+        "approve_frame",
+        "frames",
     ]
     scene_number: int | None
     instruction: str

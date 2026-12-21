@@ -20,6 +20,20 @@ class Settings(BaseSettings):
     openai_model: str = ""
     openai_max_output_tokens: int = Field(default=6000, ge=500, le=20000)
 
+    image_provider: Literal["mock", "openai", "gemini"] = "mock"
+    openai_image_model: str = ""
+    openai_image_size: str = "1024x1536"
+    openai_image_quality: Literal["low", "medium", "high", "auto"] = "medium"
+    openai_image_estimate_cents: int = Field(default=0, ge=0)
+    gemini_api_key: SecretStr = SecretStr("")
+    gemini_image_model: str = ""
+    gemini_image_size: Literal["1K", "2K", "4K"] = "1K"
+    gemini_image_estimate_cents: int = Field(default=0, ge=0)
+    image_project_budget_cents: int = Field(default=0, ge=0)
+    image_monthly_budget_cents: int = Field(default=0, ge=0)
+    image_max_references: int = Field(default=6, ge=1, le=12)
+    image_timeout_seconds: int = Field(default=240, ge=10, le=600)
+
     @model_validator(mode="after")
     def validate_provider(self):
         if self.agent_mode == "openai" and not (

@@ -1,7 +1,6 @@
 from app.models.schemas import SceneContent
 
-# Nodes describe future media products. Revisions persist this plan now;
-# actual asset state and per-version edges arrive with media generation.
+# Revision plans cover both existing assets and media products added in later iterations.
 DEPENDENTS = {
     "keyframe": {"video", "animatic"},
     "video": {"lip_sync", "render"},

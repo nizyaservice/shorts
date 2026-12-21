@@ -137,6 +137,7 @@ class MockProvider:
         lower = text.lower().strip().rstrip(".!")
         number = scene_number(lower)
         action = "clarify"
+        version = None
         if re.search(
             r"\b(?:во всех роликах|в будущих роликах|всегда|навсегда|глобальн\w*|правил\w* бренда|канон\w*)\b",
             lower,
@@ -161,6 +162,30 @@ class MockProvider:
             action = "next"
         elif lower in {"статус", "status"}:
             action = "status"
+        elif "кадр" in lower and context["project"]["stage"] not in {
+            "idea",
+            "concept_review",
+        }:
+            match = re.search(r"(?:верси\w*|вариант\w*|v)\s*(\d+)", lower)
+            version = int(match.group(1)) if match else None
+            if not number and any(
+                word in lower for word in ("покажи", "список", "кадры")
+            ):
+                action = "frames"
+            elif number and any(word in lower for word in ("верни", "восстанови")):
+                action = "restore_frame"
+            elif number and ("утверд" in lower or "одобр" in lower) and version:
+                action = "approve_frame"
+            elif number and any(
+                word in lower for word in ("передел", "измени", "исправ", "редактир")
+            ):
+                action = "edit_frame"
+            elif number and any(
+                word in lower for word in ("сгенер", "создай", "новый", "вариант")
+            ):
+                action = "generate_frame"
+            elif number and any(word in lower for word in ("покажи", "просмотр")):
+                action = "frames"
         elif number and "верни" in lower:
             action = "restore"
         elif number:
@@ -173,6 +198,6 @@ class MockProvider:
             action=action,
             scene_number=number,
             instruction=text,
-            version=None,
+            version=version,
             reply="Укажите номер сцены и желаемую правку или воспользуйтесь кнопками согласования.",
         )

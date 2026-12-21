@@ -19,13 +19,35 @@ class Stage(StrEnum):
     SCRIPT_PENDING = "script_pending"
     SCRIPT_REVIEW = "script_review"
     SCRIPT_APPROVED = "script_approved"
+    KEYFRAMES_REVIEW = "keyframes_review"
+    KEYFRAMES_APPROVED = "keyframes_approved"
 
 
 TRANSITIONS = {
     "idea": ({Stage.IDEA, Stage.CONCEPT_REVIEW}, Stage.CONCEPT_REVIEW),
     "approve_concept": ({Stage.CONCEPT_REVIEW}, Stage.SCRIPT_PENDING),
     "generate_script": ({Stage.SCRIPT_PENDING}, Stage.SCRIPT_REVIEW),
-    "revise_scene": ({Stage.SCRIPT_REVIEW, Stage.SCRIPT_APPROVED}, Stage.SCRIPT_REVIEW),
+    "revise_scene": (
+        {
+            Stage.SCRIPT_REVIEW,
+            Stage.SCRIPT_APPROVED,
+            Stage.KEYFRAMES_REVIEW,
+            Stage.KEYFRAMES_APPROVED,
+        },
+        Stage.SCRIPT_REVIEW,
+    ),
+    "generate_keyframe": (
+        {Stage.SCRIPT_APPROVED, Stage.KEYFRAMES_REVIEW, Stage.KEYFRAMES_APPROVED},
+        Stage.KEYFRAMES_REVIEW,
+    ),
+    "approve_keyframe": (
+        {Stage.SCRIPT_APPROVED, Stage.KEYFRAMES_REVIEW, Stage.KEYFRAMES_APPROVED},
+        Stage.KEYFRAMES_REVIEW,
+    ),
+    "approve_keyframes": (
+        {Stage.SCRIPT_APPROVED, Stage.KEYFRAMES_REVIEW, Stage.KEYFRAMES_APPROVED},
+        Stage.KEYFRAMES_APPROVED,
+    ),
     "approve_script": ({Stage.SCRIPT_REVIEW}, Stage.SCRIPT_APPROVED),
 }
 

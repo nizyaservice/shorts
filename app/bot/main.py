@@ -11,10 +11,12 @@ from aiogram.types import (
     Message,
 )
 from aiogram.types.input_file import BufferedInputFile
+from pydantic import ValidationError
 
 from app.config.logging import configure_events
 from app.config.logging import event as log_event
 from app.config.settings import Settings
+from app.models.media import FrameChatResult, FrameRequest
 from app.models.schemas import ChatResult, ProjectView, StoryboardView
 from app.security.auth import telegram_allowed
 from app.services.bootstrap import make_studio
@@ -32,6 +34,12 @@ HELP = """Nizya Studio — режиссёрский чат.
 /history — история версий и правок
 /stop, /resume — пауза и возобновление
 /library — паспорта персонажей
+/frames [сцена] — ключевые кадры и варианты
+/frame_gen НОМЕР [количество 1–4] [mock|openai|gemini] — подготовить вариант
+/frame_edit НОМЕР ВЕРСИЯ ТЕКСТ — редактировать кадр
+/frame_jobs — запросы генерации и повторный просмотр результатов
+/frame_reconcile ID ПРОВЕРЕНО — закрыть неоднозначный запрос после проверки у провайдера
+/image_costs — оценка расходов на кадры
 Отправьте идею обычным текстом. После согласования концепции выберите «Следующий этап». Правки: «Переделай третью сцену. Низя удивлена».
 Референс: отправьте фото или файл с подписью /reference nizya или /reference mozhna; подтвердите добавление кнопкой.
 """
@@ -94,6 +102,8 @@ def project_keyboard(project: ProjectView):
                 button("Переделать", f"edit:{pid}"),
             ]
         )
+    elif project.stage in {"script_approved", "keyframes_review", "keyframes_approved"}:
+        rows.append([button("Ключевые кадры", f"frames:{pid}")])
     rows.append([button("Остановить генерацию", f"stop:{pid}")])
     return markup(*rows)
 
@@ -131,7 +141,96 @@ async def send_storyboard(message, storyboard: StoryboardView):
     )
 
 
-async def send_result(message, result: ChatResult):
+async def send_jobs(message, jobs):
+    for job in jobs:
+        label = f"Сцена {job.scene_number} · {job.provider} · {job.model} · {job.operation}\nID: {job.id}\nОценка: {job.estimate_cents / 100:.2f} USD · {job.status}"
+        if job.error:
+            label += f"\n{job.error}"
+        rows = []
+        if job.status == "queued":
+            rows.append([button("Подтвердить генерацию", f"frun:{job.id}")])
+        elif job.version_id:
+            rows.append([button("Посмотреть кадр", f"fshow:{job.version_id}")])
+        await message.answer(label, reply_markup=markup(*rows) if rows else None)
+
+
+async def send_frames(message, status, *, scene_detail=False):
+    approved = sum(item.approved_version is not None for item in status.scenes)
+    await message.answer(
+        f"Ключевые кадры · {status.stage} · утверждено {approved}/{len(status.scenes)}"
+    )
+    for scene in status.scenes:
+        current = [version for version in scene.versions if version.current]
+        label = (
+            f"Сцена {scene.scene_number} · утверждён v{scene.approved_version}"
+            if scene.approved_version
+            else f"Сцена {scene.scene_number} · ожидает утверждения"
+        )
+        label += f" · вариантов {len(current)}"
+        pid = status.project_id
+        rows = [
+            [
+                button("1 вариант", f"fgen:{pid}:{scene.scene_number}:1"),
+                button("2 варианта", f"fgen:{pid}:{scene.scene_number}:2"),
+            ]
+        ]
+        if scene_detail:
+            for version in scene.versions[-20:]:
+                flag = (
+                    "утверждён"
+                    if version.approved
+                    else "актуален"
+                    if version.current
+                    else "устарел"
+                )
+                rows.append(
+                    [button(f"v{version.version} · {flag}", f"fshow:{version.id}")]
+                )
+            if any(
+                version.current and version.previously_approved and not version.approved
+                for version in scene.versions
+            ):
+                rows.append(
+                    [
+                        button(
+                            "Предыдущая утверждённая версия",
+                            f"frestore:{pid}:{scene.scene_number}",
+                        )
+                    ]
+                )
+        else:
+            rows.append([button("Все варианты", f"fscene:{pid}:{scene.scene_number}")])
+        await message.answer(label, reply_markup=markup(*rows))
+
+
+async def send_frame(message, service, owner, version):
+    preview = await asyncio.to_thread(service.file, owner, version.id, preview=True)
+    label = f"Сцена {version.scene_number} · кадр v{version.version} · {version.width}×{version.height} · {version.provider}"
+    label += (
+        "\nУтверждён"
+        if version.approved
+        else "\nНа согласовании"
+        if version.current
+        else "\nУстаревший вариант"
+    )
+    rows = [
+        [
+            button("Переделать", f"fedit:{version.id}"),
+            button("Оригинал PNG", f"ffile:{version.id}"),
+        ]
+    ]
+    if version.current and not version.approved:
+        rows.insert(0, [button("Утвердить", f"fapprove:{version.id}")])
+    await message.answer_photo(
+        BufferedInputFile(
+            preview, filename=f"scene-{version.scene_number}-v{version.version}.jpg"
+        ),
+        caption=label,
+        reply_markup=markup(*rows),
+    )
+
+
+async def send_result(message, result: ChatResult, frames_service=None):
     if result.concept:
         concept = result.concept
         await send_text(
@@ -140,6 +239,17 @@ async def send_result(message, result: ChatResult):
         )
     if result.storyboard:
         await send_storyboard(message, result.storyboard)
+    if isinstance(result, FrameChatResult):
+        if result.jobs:
+            await send_jobs(message, result.jobs)
+        if result.frames:
+            await send_frames(
+                message, result.frames, scene_detail=len(result.frames.scenes) == 1
+            )
+        if result.frame and frames_service:
+            await send_frame(
+                message, frames_service, message.from_user.id, result.frame
+            )
     await send_text(message, result.message, project_keyboard(result.project))
 
 
@@ -283,6 +393,78 @@ def make_router(settings, studio, library):
             await asyncio.to_thread(library.get, message.from_user.id),
         )
 
+    @router.message(Command("frames"))
+    async def frames_command(message: Message, command: CommandObject):
+        try:
+            number = int(command.args) if command.args else None
+        except ValueError:
+            await message.answer("/frames [номер сцены]")
+            return
+        status = await asyncio.to_thread(
+            studio.frames.status, message.from_user.id, None, number
+        )
+        await send_frames(message, status, scene_detail=number is not None)
+
+    @router.message(Command("frame_gen", "frame_edit"))
+    async def prepare_frame(message: Message, command: CommandObject):
+        try:
+            parts = (command.args or "").split(maxsplit=2)
+            number = int(parts[0])
+            if command.command == "frame_edit":
+                request = FrameRequest(base_version=int(parts[1]), instruction=parts[2])
+            else:
+                request = FrameRequest(
+                    variants=int(parts[1]) if len(parts) > 1 else 1,
+                    provider=parts[2] if len(parts) > 2 else None,
+                )
+        except (ValueError, IndexError, ValidationError):
+            await message.answer(
+                "/frame_gen НОМЕР [количество] [провайдер] или /frame_edit НОМЕР ВЕРСИЯ ТЕКСТ"
+            )
+            return
+        await send_jobs(
+            message,
+            await asyncio.to_thread(
+                studio.frames.prepare, message.from_user.id, None, number, request
+            ),
+        )
+
+    @router.message(Command("frame_jobs"))
+    async def frame_jobs(message: Message):
+        jobs = await asyncio.to_thread(studio.frames.jobs, message.from_user.id)
+        if not jobs:
+            await message.answer("Запросов генерации пока нет.")
+            return
+        await send_jobs(message, jobs[-20:])
+        if len(jobs) > 20:
+            await message.answer(
+                "Показаны последние 20 запросов. Полная история доступна через API и CLI."
+            )
+
+    @router.message(Command("frame_reconcile"))
+    async def frame_reconcile(message: Message, command: CommandObject):
+        parts = (command.args or "").split()
+        if len(parts) != 2 or parts[1] != "ПРОВЕРЕНО":
+            await message.answer(
+                "После проверки у провайдера: /frame_reconcile ID ПРОВЕРЕНО. Оценка останется учтённой в бюджете."
+            )
+            return
+        await send_jobs(
+            message,
+            [
+                await asyncio.to_thread(
+                    studio.frames.close_unknown, message.from_user.id, parts[0]
+                )
+            ],
+        )
+
+    @router.message(Command("image_costs"))
+    async def image_costs(message: Message):
+        costs = await asyncio.to_thread(studio.frames.costs, message.from_user.id)
+        await message.answer(
+            f"Резерв проекта: {costs.project_reserved_cents / 100:.2f} / {costs.project_budget_cents / 100:.2f} USD\nРезерв месяца: {costs.month_reserved_cents / 100:.2f} / {costs.monthly_budget_cents / 100:.2f} USD"
+        )
+
     @router.message(F.photo | F.document)
     async def reference(message: Message, bot: Bot):
         caption = (message.caption or "").split()
@@ -362,6 +544,70 @@ def make_router(settings, studio, library):
                     studio.restore_scene, owner, pid, int(parts[2]), None, int(parts[3])
                 )
                 await send_result(message, result)
+            elif action == "frames" and len(parts) == 2:
+                await send_frames(
+                    message, await asyncio.to_thread(studio.frames.status, owner, pid)
+                )
+            elif action == "fscene" and len(parts) == 3:
+                await send_frames(
+                    message,
+                    await asyncio.to_thread(
+                        studio.frames.status, owner, pid, int(parts[2])
+                    ),
+                    scene_detail=True,
+                )
+            elif action == "fgen" and len(parts) == 4:
+                request = FrameRequest(variants=int(parts[3]))
+                await send_jobs(
+                    message,
+                    await asyncio.to_thread(
+                        studio.frames.prepare, owner, pid, int(parts[2]), request
+                    ),
+                )
+            elif action == "frun" and len(parts) == 2:
+                await message.answer("Генерация запущена. Результат придёт в этот чат…")
+                job = await asyncio.to_thread(studio.frames.run, owner, pid)
+                if job.version_id:
+                    version = await asyncio.to_thread(
+                        studio.frames.get_version, owner, job.version_id
+                    )
+                    await send_frame(message, studio.frames, owner, version)
+                else:
+                    await send_jobs(message, [job])
+            elif action == "fshow" and len(parts) == 2:
+                version = await asyncio.to_thread(studio.frames.get_version, owner, pid)
+                await send_frame(message, studio.frames, owner, version)
+            elif action == "fapprove" and len(parts) == 2:
+                version = await asyncio.to_thread(studio.frames.approve, owner, pid)
+                await send_frame(message, studio.frames, owner, version)
+                project = await asyncio.to_thread(
+                    studio.get_project_status, owner, version.project_id
+                )
+                await message.answer(
+                    project_text(project), reply_markup=project_keyboard(project)
+                )
+            elif action == "frestore" and len(parts) == 3:
+                version = await asyncio.to_thread(
+                    studio.frames.restore, owner, pid, int(parts[2])
+                )
+                await send_frame(message, studio.frames, owner, version)
+            elif action == "fedit" and len(parts) == 2:
+                version = await asyncio.to_thread(studio.frames.get_version, owner, pid)
+                await asyncio.to_thread(
+                    studio.select_project, owner, version.project_id
+                )
+                await message.answer(
+                    f"Проект выбран. Отправьте /frame_edit {version.scene_number} {version.version} ВАША_ПРАВКА"
+                )
+            elif action == "ffile" and len(parts) == 2:
+                version = await asyncio.to_thread(studio.frames.get_version, owner, pid)
+                content = await asyncio.to_thread(studio.frames.file, owner, version.id)
+                await message.answer_document(
+                    BufferedInputFile(
+                        content,
+                        filename=f"scene-{version.scene_number}-v{version.version}.png",
+                    )
+                )
             elif action == "ref" and len(parts) == 2:
                 await asyncio.to_thread(library.approve_reference, owner, pid)
                 await message.answer("Референс утверждён в библиотеке.")
@@ -378,7 +624,7 @@ def make_router(settings, studio, library):
         result = await asyncio.to_thread(
             studio.chat, message.from_user.id, None, message.text
         )
-        await send_result(message, result)
+        await send_result(message, result, studio.frames)
 
     return router
 
