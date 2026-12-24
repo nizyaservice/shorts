@@ -59,6 +59,8 @@ class MockProvider:
         ]
         count = round(concept.duration_seconds / 4)
         duration, remainder = divmod(concept.duration_seconds, count)
+        notes = context.get("brand", {}).get("director_notes", [])
+        guidance = " Замечания режиссёра: " + " / ".join(notes) if notes else ""
         scenes = []
         for index in range(count):
             beat = beats[min(index, len(beats) - 1)]
@@ -83,8 +85,8 @@ class MockProvider:
                     if index % 2 == 0
                     else [],
                     sound_effects=["Акцент действия"],
-                    image_prompt=f"9:16. {beat}. Использовать утверждённые референсы {', '.join(characters)}.",
-                    video_prompt=f"{beat}. Плавное движение в вертикальной композиции.",
+                    image_prompt=f"9:16. {beat}. Использовать утверждённые референсы {', '.join(characters)}.{guidance}",
+                    video_prompt=f"{beat}. Плавное движение в вертикальной композиции.{guidance}",
                 )
             )
         return Script(scenes=scenes)
@@ -148,7 +150,7 @@ class MockProvider:
                 scene_number=None,
                 instruction=text,
                 version=None,
-                reply="Это похоже на изменение постоянной библиотеки. Уточните конкретную правку сцены; глобальные правила требуют отдельного подтверждения.",
+                reply="Это похоже на изменение постоянной библиотеки. Уточните конкретную правку сцены; глобальные правила требуют отдельного подтверждения. Используйте «Запомни: текст правила».",
             )
         if lower in {
             "утвердить",

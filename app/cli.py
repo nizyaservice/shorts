@@ -66,6 +66,7 @@ def main():
         "stop",
         "resume",
         "library",
+        "memory",
         "demo",
         "frame-demo",
         "production-demo",
@@ -79,6 +80,11 @@ def main():
         "animatic-prepare",
     ):
         commands.add_parser(name)
+    remember = commands.add_parser("remember")
+    remember.add_argument("text", nargs="?")
+    remember.add_argument("--revision")
+    for action in ("memory-confirm", "memory-disable"):
+        commands.add_parser(action).add_argument("id")
     commands.add_parser("select").add_argument("id")
     for name in ("chat", "idea"):
         commands.add_parser(name).add_argument("text")
@@ -205,6 +211,14 @@ def main():
                 result = studio.history(*common)
             case "stop" | "resume":
                 result = studio.pause(*common, args.command == "stop")
+            case "remember":
+                result = studio.memory.propose(*common, args.text, args.revision)
+            case "memory":
+                result = studio.memory.history(owner)
+            case "memory-confirm":
+                result = studio.memory.confirm(owner, args.id)
+            case "memory-disable":
+                result = studio.memory.disable(owner, args.id)
             case "library":
                 result = library.get(owner)
             case "reference":

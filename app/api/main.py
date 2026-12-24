@@ -26,6 +26,11 @@ class Text(Schema):
     text: str = Field(min_length=1, max_length=4000)
 
 
+class NoteRequest(Schema):
+    text: str | None = Field(default=None, min_length=1, max_length=400)
+    revision_id: str | None = Field(default=None, min_length=32, max_length=32)
+
+
 class ApprovalRequest(Schema):
     stage: str
     version: int = Field(gt=0)
@@ -84,6 +89,22 @@ def create_app(settings: Settings | None = None, studio=None) -> FastAPI:
     @app.post("/projects", status_code=201)
     def create(body: Title, user: int = Depends(owner)):
         return studio.create_project(user, body.title)
+
+    @app.post("/projects/{project_id}/notes", status_code=201)
+    def propose_note(project_id: str, body: NoteRequest, user: int = Depends(owner)):
+        return studio.memory.propose(user, project_id, body.text, body.revision_id)
+
+    @app.get("/library/notes")
+    def list_notes(user: int = Depends(owner)):
+        return studio.memory.history(user)
+
+    @app.post("/library/notes/{note_id}/confirm")
+    def confirm_note(note_id: str, user: int = Depends(owner)):
+        return studio.memory.confirm(user, note_id)
+
+    @app.post("/library/notes/{note_id}/disable")
+    def disable_note(note_id: str, user: int = Depends(owner)):
+        return studio.memory.disable(user, note_id)
 
     @app.get("/projects")
     def projects(user: int = Depends(owner)):

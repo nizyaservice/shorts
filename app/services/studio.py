@@ -1,3 +1,5 @@
+import re
+
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -37,6 +39,7 @@ from app.models.schemas import (
 )
 from app.providers.creative import CreativeProvider
 from app.services.library import ensure_library, library_context
+from app.services.memory import Memory, approved_revisions, project_notes
 from app.workflow.dependencies import invalidated_by
 from app.workflow.engine import Conflict, NotFound, Stage, WorkflowError, transition
 from app.workflow.media import (
@@ -60,6 +63,7 @@ class Studio:
     def __init__(self, sessions, agent: CreativeProvider):
         self.sessions = sessions
         self.agent = agent
+        self.memory = Memory(self)
 
     def _project(self, session, owner: int, project_id: str | None) -> Project:
         if project_id is None:
@@ -196,6 +200,7 @@ class Studio:
     def _context(self, session, project: Project) -> dict:
         context = library_context(session, project.owner_id)
         context["project"] = project_view(project).model_dump()
+        context["brand"]["director_notes"] = project_notes(session, project)
         concept = self._concept(session, project)
         context["concept"] = concept.model_dump() if concept else None
         messages = session.scalars(
@@ -331,7 +336,22 @@ class Studio:
                 if stage == "concept"
                 else "Сценарий утверждён. Можно работать с ключевыми кадрами."
             )
-            return ChatResult(message=text, project=project_view(project))
+            revisions = {}
+            if stage == "script":
+                revisions = {
+                    item.scene_number: item.id
+                    for item in session.scalars(
+                        approved_revisions(owner).where(
+                            Revision.project_id == project.id,
+                            Storyboard.version == version,
+                        )
+                    )
+                }
+            return ChatResult(
+                message=text,
+                project=project_view(project),
+                approved_revisions=revisions,
+            )
 
     def _new_scene_version(
         self, session, scene_id: str, content: SceneContent
@@ -616,6 +636,7 @@ class Studio:
                         for key in (
                             "storyboard_version",
                             "scene_number",
+                            "id",
                             "previous_scene_version",
                             "new_scene_version",
                             "instruction",
@@ -632,6 +653,30 @@ class Studio:
         text = checked_text(text)
         snapshot, context = self._snapshot(owner, project_id)
         args = (owner, snapshot.id)
+        remember = re.fullmatch(
+            r"запомни(?: для (?:следующих|будущих) (?:роликов|видео))?(?:\s*[:—,]\s*|\s+)(.*)"
+            r"|в (?:следующих|будущих) (?:роликах|видео)(?:\s*[:—,]\s*|\s+)(.*)",
+            text,
+            re.DOTALL | re.IGNORECASE,
+        )
+        if remember:
+            instruction = (remember[1] or remember[2] or "").strip()
+            if re.fullmatch(
+                r"(?:это|(?:эту|последнюю) (?:правку|поправку))(?: для (?:следующих|будущих) (?:роликов|видео))?[.!]?",
+                instruction,
+                re.IGNORECASE,
+            ):
+                revisions = self.history(*args)["revisions"]
+                if not revisions:
+                    raise WorkflowError("Уточните замечание через /remember ТЕКСТ.")
+                note = self.memory.propose(*args, revision_id=revisions[-1]["id"])
+            else:
+                note = self.memory.propose(*args, instruction)
+            return ChatResult(
+                message="Подтвердите замечание для будущих проектов.",
+                project=snapshot,
+                note=note,
+            )
         normalized = text.lower().strip().rstrip(".!")
         explicit_actions = {
             "утвердить": "approve",

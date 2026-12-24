@@ -13,6 +13,7 @@ from aiogram.types import (
 from aiogram.types.input_file import BufferedInputFile
 from pydantic import ValidationError
 
+from app.bot.memory import show_note
 from app.bot.production import send_media, send_production
 from app.bot.renders import send_inputs, send_render, send_render_file, send_render_list
 from app.config.logging import configure_events
@@ -44,6 +45,9 @@ HELP = """Nizya Studio — режиссёрский чат.
 /history — история версий и правок
 /stop, /resume — пауза и возобновление
 /library — паспорта персонажей
+/remember ТЕКСТ — предложить правило для будущих проектов
+/memory — замечания, подтверждение и отключение
+/remember_from ID ТЕКСТ — обобщить согласованную правку
 /frames [сцена] — ключевые кадры и варианты
 /frame_gen НОМЕР [количество 1–4] [mock|openai|gemini] — подготовить вариант
 /frame_edit НОМЕР ВЕРСИЯ ТЕКСТ — редактировать кадр
@@ -307,6 +311,24 @@ async def send_frame(message, service, owner, version):
 
 
 async def send_result(message, result: ChatResult, frames_service=None):
+    if result.note:
+        await show_note(message, result.note)
+        return
+    if result.approved_revisions:
+        await message.answer(
+            "Сохранить замечание для будущих роликов? Выберите правку и проверьте текст.",
+            reply_markup=markup(
+                *[
+                    [
+                        button(
+                            f"Сцена {number} · запомнить правку",
+                            f"noterev:{identifier}",
+                        )
+                    ]
+                    for number, identifier in result.approved_revisions.items()
+                ]
+            ),
+        )
     if result.concept:
         concept = result.concept
         await send_text(
@@ -469,6 +491,38 @@ def make_router(settings, studio, library):
         await message.answer(
             "Сравнить сценарии: /storyboard 1, /storyboard 2. Сравнить сцены: /scene 3 1, /scene 3 2."
         )
+
+    @router.message(Command("remember", "remember_from"))
+    async def remember(message: Message, command: CommandObject):
+        text = command.args or ""
+        revision_id = None
+        if command.command == "remember_from":
+            revision_id, _, text = text.partition(" ")
+            if not revision_id or not text.strip():
+                raise WorkflowError("Используйте /remember_from ID ТЕКСТ")
+        note = await asyncio.to_thread(
+            studio.memory.propose,
+            message.from_user.id,
+            text=text,
+            revision_id=revision_id,
+        )
+        await show_note(message, note)
+
+    @router.message(Command("memory"))
+    async def memory(message: Message, command: CommandObject):
+        notes = await asyncio.to_thread(studio.memory.history, message.from_user.id)
+        try:
+            page = int(command.args or 1)
+        except ValueError as exc:
+            raise WorkflowError("Укажите номер страницы /memory 1") from exc
+        if page < 1 or page > max(1, (len(notes) + 6) // 7):
+            raise WorkflowError("Страница отсутствует. Откройте /memory.")
+        if not notes:
+            await message.answer("Замечаний пока нет. Используйте /remember ТЕКСТ.")
+        for note in notes[(page - 1) * 7 : page * 7]:
+            await show_note(message, note)
+        if page * 7 < len(notes):
+            await message.answer(f"Далее /memory {page + 1}")
 
     @router.message(Command("library"))
     async def show_library(message: Message):
@@ -946,6 +1000,19 @@ def make_router(settings, studio, library):
                         filename=f"scene-{version.scene_number}-v{version.version}.png",
                     )
                 )
+            elif action in {"noterev", "noteok", "noteoff"} and len(parts) == 2:
+                if action == "noterev":
+                    note = await asyncio.to_thread(
+                        studio.memory.propose, owner, revision_id=pid
+                    )
+                else:
+                    change = (
+                        studio.memory.confirm
+                        if action == "noteok"
+                        else studio.memory.disable
+                    )
+                    note = await asyncio.to_thread(change, owner, pid)
+                await show_note(message, note)
             elif action == "ref" and len(parts) == 2:
                 await asyncio.to_thread(library.approve_reference, owner, pid)
                 await message.answer("Референс утверждён в библиотеке.")

@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -103,7 +104,21 @@ class ProjectView(Schema):
     row_version: int
 
 
+class NoteView(Schema):
+    id: str
+    project_id: str
+    project_title: str
+    revision_id: str | None
+    text: str
+    status: Literal["draft", "active", "disabled"]
+    created_at: datetime
+    confirmed_at: datetime | None
+    disabled_at: datetime | None
+
+
 class ChatResult(Schema):
+    note: NoteView | None = None
+    approved_revisions: dict[int, str] = Field(default_factory=dict)
     message: str
     project: ProjectView
     concept: Concept | None = None
