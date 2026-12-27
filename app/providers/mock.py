@@ -39,7 +39,7 @@ class MockProvider:
             plot=f"Низя сталкивается с ситуацией из идеи: {idea}. Затем показывает решение и завершает историю коротким финалом.",
             duration_seconds=48,
             characters=characters,
-            brand_integration="Упоминание VPN-бренда без неподтверждённых обещаний.",
+            brand_integration=f"Упоминание {context['brand']['name']} без неподтверждённых обещаний.",
         )
 
     def script(self, concept: Concept, context: dict) -> Script:

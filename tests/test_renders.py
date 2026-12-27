@@ -1,6 +1,7 @@
 import asyncio
 import itertools
 import json
+import subprocess
 from io import BytesIO
 from unittest.mock import AsyncMock
 from urllib.parse import unquote
@@ -78,8 +79,18 @@ def test_final_render_versioning_export_and_approval(studio, settings, ready_ren
             studio.renders.prepare(11, pid, RenderRequest(music_id=foreign.id))
         path = f"/projects/{pid}/renders"
         assert client.post(path, headers=other, json={}).status_code == 404
+        # Project-independent approved artwork is frozen before worker startup.
+        from test_brand import sample_image
+
+        name = studio.branding.rename(11, "Nizya VPN")
+        studio.branding.confirm(11, name["id"])
+        card = studio.branding.upload(11, sample_image(), 2)
+        studio.branding.confirm(11, card["id"])
         job = client.post(path, headers=auth, json={}).json()
         view = studio.renders.get(11, job["id"])
+        assert view.end_card_id == card["id"] and view.end_card_seconds == 2
+        assert view.duration_seconds == 17
+        studio.branding.confirm(11, studio.branding.remove(11)["id"])
         assert view.music_id == music["id"] and view.logo_id == logo.id
         assert view.effects_count == 3
         studio.jobs.confirm(11, [job["id"]], notify=True)
@@ -107,6 +118,31 @@ def test_final_render_versioning_export_and_approval(studio, settings, ready_ren
         assert client.get(base + "/files/final", headers=other).status_code == 404
         final = client.get(base + "/files/final", headers=auth)
         assert final.status_code == 200 and final.headers["content-type"] == "video/mp4"
+        # Sample the area occupied by the red project logo during the story.
+        pixel = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                "pipe:0",
+                "-ss",
+                "16",
+                "-frames:v",
+                "1",
+                "-vf",
+                "crop=32:32:900:130,scale=1:1",
+                "-pix_fmt",
+                "rgb24",
+                "-f",
+                "rawvideo",
+                "-",
+            ],
+            input=final.content,
+            capture_output=True,
+            check=True,
+        ).stdout
+        assert tuple(pixel) == pytest.approx((35, 187, 90), abs=10)
         info = probe(final.content, "mp4", "video")
         assert (info["width"], info["height"], info["codec"], info["audio_codec"]) == (
             1080,
@@ -115,7 +151,7 @@ def test_final_render_versioning_export_and_approval(studio, settings, ready_ren
             "aac",
         )
         assert info["fps"] == "24/1" and info["duration_seconds"] == pytest.approx(
-            15, abs=0.1
+            17, abs=0.1
         )
         preview = probe(
             client.get(base + "/files/preview", headers=auth).content, "mp4", "video"
@@ -127,7 +163,19 @@ def test_final_render_versioning_export_and_approval(studio, settings, ready_ren
         ) as archive:
             assert archive.testzip() is None
             timeline = json.loads(archive.read("timeline.json"))
-            assert timeline["total_frames"] == 360
+            assert timeline["total_frames"] == 408
+            assert timeline["brand_name"] == "Nizya VPN"
+            assert timeline["end_card"]["start_frame"] == 360
+            assert timeline["end_card"]["frame_count"] == 48
+            assert archive.read(
+                timeline["end_card"]["original_file"]
+            ) == studio.branding.image(11, card["id"])
+            assert (
+                probe(archive.read(timeline["end_card"]["edit_file"]), "mp4", "video")[
+                    "duration_seconds"
+                ]
+                == 2
+            )
             assert len(timeline["scenes"]) == 3
             assert len(timeline["effects"]) == 3
             for scene, clip in zip(timeline["scenes"], clips, strict=True):
@@ -146,7 +194,11 @@ def test_final_render_versioning_export_and_approval(studio, settings, ready_ren
                     unquote(media.attrib["src"]).removeprefix("./")
                     in archive.namelist()
                 )
-            assert len(root.findall(".//spine/asset-clip")) == 3
+            assert len(root.findall(".//spine/asset-clip")) == 4
+            assert (
+                root.find(".//spine/asset-clip[@name='End card']").attrib["offset"]
+                == "15s"
+            )
             assert {item.attrib["role"] for item in root.findall(".//audio")} == {
                 "dialogue",
                 "effects",
@@ -157,6 +209,7 @@ def test_final_render_versioning_export_and_approval(studio, settings, ready_ren
         changed = studio.chat(11, pid, "Сделай музыку тише на 3 дБ")
         assert changed.renders[0].settings.music_gain_db == -25
         second = run_jobs(studio, changed.jobs)[0]
+        assert studio.renders.get(11, second.version_id).end_card_id is None
         assert studio.renders.get(11, render.id).approved
         assert studio.renders.approve(11, second.version_id).version == 2
         restored = studio.chat(11, pid, "Верни предыдущий вариант финального монтажа")

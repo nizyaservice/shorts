@@ -38,6 +38,7 @@ from app.models.schemas import (
     StoryboardView,
 )
 from app.providers.creative import CreativeProvider
+from app.services.branding import check_length
 from app.services.library import ensure_library, library_context
 from app.services.memory import Memory, approved_revisions, project_notes
 from app.workflow.dependencies import invalidated_by
@@ -264,6 +265,7 @@ class Studio:
             else f"Исходная идея: {snapshot.idea}\nПравка: {idea}"
         )
         concept = self.agent.concept(prompt, context)
+        check_length(concept.duration_seconds, context["brand"]["end_card"])
         allowed = {character["id"] for character in context["characters"]}
         if not set(concept.characters) <= allowed or len(
             set(concept.characters)
@@ -477,6 +479,7 @@ class Studio:
             - original.duration_seconds
             + replacement.duration_seconds
         )
+        check_length(total, context["brand"]["end_card"])
         if not 15 <= total <= 60:
             raise WorkflowError("Новый хронометраж выходит за диапазон 15–60 секунд.")
         return self._save_revision(owner, snapshot, scene, replacement, instruction)

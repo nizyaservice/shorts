@@ -1,6 +1,7 @@
 from app.agent.controller import make_agent
 from app.config.settings import Settings
 from app.database.session import make_sessions
+from app.services.branding import Branding
 from app.services.budget import Budget
 from app.services.frames import Frames
 from app.services.jobs import Jobs
@@ -15,6 +16,7 @@ def make_studio(settings: Settings | None = None) -> Studio:
     settings = settings or Settings()
     studio = Studio(make_sessions(settings.database_url), make_agent(settings))
     storage = LocalStorage(settings.data_dir)
+    studio.branding = Branding(studio.sessions, storage)
     studio.frames = Frames(studio, settings, storage)
     studio.budget = Budget(studio, settings)
     studio.production = Production(studio, settings, storage)

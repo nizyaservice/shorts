@@ -27,6 +27,7 @@ from app.providers.media.fal import FalVideoProvider, video_config
 from app.providers.media.kling import KlingProvider
 from app.providers.media.mock import MockAudioProvider, MockVideoProvider
 from app.rendering.ffmpeg import probe, render_animatic
+from app.services.branding import check_length, end_card
 from app.services.budget import check_budget, lock_budget, reserve_job, settle_job
 from app.workflow.engine import Conflict, NotFound, Stage, WorkflowError, transition
 from app.workflow.media import (
@@ -326,6 +327,10 @@ class Production:
             project = self._project(session, owner, project_id, "generate_video")
             board = self.studio._storyboard(session, project)
             animatic = self._approved_animatic(session, project, board)
+            check_length(
+                animatic.details["timeline"]["duration_seconds"],
+                end_card(session, owner),
+            )
             timings = {
                 item["scene_number"]: item["duration"]
                 for item in animatic.details["timeline"]["scenes"]
@@ -1027,6 +1032,7 @@ class Production:
             board = self.studio._storyboard(session, project)
             if operation == "animatic":
                 timeline = version.details["timeline"]
+                check_length(timeline["duration_seconds"], end_card(session, owner))
                 if timeline["duration_seconds"] > 60.05:
                     raise WorkflowError(
                         "Черновик длиннее 60 секунд. Сократите реплики и пересогласуйте хронометраж."

@@ -65,6 +65,8 @@ class RenderView(Schema):
     warnings: list[str]
     music_id: str | None = None
     logo_id: str | None = None
+    end_card_id: str | None = None
+    end_card_seconds: int = 0
     effects_count: int = 0
     metrics: dict = Field(default_factory=dict)
     duration_seconds: float

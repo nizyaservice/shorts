@@ -219,6 +219,43 @@ def create_app(settings: Settings | None = None, studio=None) -> FastAPI:
     ):
         return studio.frames.restore(user, project_id, number, body.version, slot=slot)
 
+    @app.get("/library")
+    def get_library(user: int = Depends(owner)):
+        return Library(studio.sessions, studio.frames.storage).get(user)
+
+    @app.post("/library/brand/name", status_code=201)
+    def brand_name(body: Title, user: int = Depends(owner)):
+        return studio.branding.rename(user, body.title)
+
+    @app.post("/library/brand/end-card", status_code=201)
+    async def brand_card(
+        request: Request, seconds: int = 2, user: int = Depends(owner)
+    ):
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > MAX_REFERENCE_BYTES:
+                raise HTTPException(413, "Заставка должна быть до 10 МБ.")
+            data.extend(chunk)
+        return await run_in_threadpool(
+            studio.branding.upload, user, bytes(data), seconds
+        )
+
+    @app.post("/library/brand/end-card/remove", status_code=201)
+    def remove_card(user: int = Depends(owner)):
+        return studio.branding.remove(user)
+
+    @app.get("/library/brand/{change_id}/image")
+    def card_image(change_id: str, user: int = Depends(owner)):
+        return Response(
+            studio.branding.image(user, change_id),
+            media_type="image/png",
+            headers={"Cache-Control": "private, no-store"},
+        )
+
+    @app.post("/library/brand/{change_id}/confirm")
+    def confirm_brand(change_id: str, user: int = Depends(owner)):
+        return studio.branding.confirm(user, change_id)
+
     @app.post("/library/characters/{character_id}/voice")
     def voice(character_id: str, body: VoiceRequest, user: int = Depends(owner)):
         return Library(studio.sessions, studio.frames.storage).set_voice(

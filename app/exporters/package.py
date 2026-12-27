@@ -32,7 +32,12 @@ def export_package(directory: Path, timeline: dict):
         json.dumps(timeline, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     (directory / "timeline.fcpxml").write_text(build_fcpxml(timeline), encoding="utf-8")
-    (directory / "README.txt").write_text(PACKAGE_README, encoding="utf-8")
+    readme = PACKAGE_README.replace(
+        "Nizya Studio", timeline.get("brand_name", "Nizya Studio"), 1
+    )
+    if timeline.get("end_card"):
+        readme += "\nmedia/brand/end-card.png — утверждённая заставка. media/video/end-card.mp4 — отдельный конечный клип.\n"
+    (directory / "README.txt").write_text(readme, encoding="utf-8")
     archive = directory / "resolve-package.zip"
     with ZipFile(archive, "w", compression=ZIP_STORED, allowZip64=True) as output:
         for path in sorted(directory.rglob("*")):

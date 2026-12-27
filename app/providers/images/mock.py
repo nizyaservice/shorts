@@ -20,7 +20,6 @@ class MockImageProvider:
         image = Image.new("RGB", (540, 960), color)
         draw = ImageDraw.Draw(image)
         draw.rounded_rectangle((36, 90, 504, 870), radius=35, outline="white", width=4)
-        draw.text((64, 130), "NIZYA STUDIO", fill="white", font_size=28)
         draw.text((64, 190), "MOCK KEYFRAME", fill="white", font_size=26)
         draw.text((64, 260), f"ID {request_id[:8]}", fill="white", font_size=22)
         draw.text((64, 320), f"Inputs: {len(inputs)}", fill="white", font_size=22)

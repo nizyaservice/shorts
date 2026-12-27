@@ -60,7 +60,9 @@ def build_fcpxml(timeline):
         return ref
 
     library = ET.SubElement(root, "library")
-    event = ET.SubElement(library, "event", name="Nizya Studio")
+    event = ET.SubElement(
+        library, "event", name=_xml_text(timeline.get("brand_name", "Nizya Studio"))
+    )
     project = ET.SubElement(event, "project", name=_xml_text(timeline["title"]))
     sequence = ET.SubElement(
         project,
@@ -159,7 +161,12 @@ def build_fcpxml(timeline):
                 ET.SubElement(audio, "adjust-volume", amount=f"{music['gain_db']:g}dB")
             logo = timeline.get("logo")
             if logo:
-                length = Fraction(timeline["total_frames"], fps)
+                length = Fraction(
+                    timeline["end_card"]["start_frame"]
+                    if timeline.get("end_card")
+                    else timeline["total_frames"],
+                    fps,
+                )
                 ref = resource(logo["overlay_file"], logo["name"], length, video=True)
                 ET.SubElement(
                     clip,
@@ -172,6 +179,19 @@ def build_fcpxml(timeline):
                     duration=_time(length),
                     srcEnable="video",
                 )
+    if card := timeline.get("end_card"):
+        length = Fraction(card["frame_count"], fps)
+        ref = resource(card["edit_file"], "End card", length, video=True)
+        ET.SubElement(
+            spine,
+            "asset-clip",
+            name="End card",
+            ref=ref,
+            offset=_time(Fraction(card["start_frame"], fps)),
+            start="0s",
+            duration=_time(length),
+            srcEnable="video",
+        )
     ET.indent(root)
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n'

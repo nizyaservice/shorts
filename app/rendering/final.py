@@ -86,10 +86,51 @@ def _conform(source, destination, scene, timeline, config):
         )
 
 
+def _render_end_card(directory, timeline, source_keys, storage, config):
+    card = timeline["end_card"]
+    card["original_file"] = "media/brand/end-card.png"
+    card["edit_file"] = "media/video/end-card.mp4"
+    source = directory / card["original_file"]
+    storage.copy_to(source_keys[card["id"]], source)
+    # Fit the whole approved image. Flatten transparency on black, never crop a logo.
+    with Image.open(source) as image:
+        fitted = ImageOps.contain(
+            image.convert("RGBA"), (1080, 1920), Image.Resampling.LANCZOS
+        )
+        canvas = Image.new("RGB", (1080, 1920), "black")
+        canvas.paste(
+            fitted, ((1080 - fitted.width) // 2, (1920 - fitted.height) // 2), fitted
+        )
+        canvas.save(directory / "end-card-canvas.png", format="PNG")
+    _run(
+        [
+            *_base(),
+            "-loop",
+            "1",
+            "-framerate",
+            str(timeline["fps"]),
+            "-i",
+            str(directory / "end-card-canvas.png"),
+            "-an",
+            "-frames:v",
+            str(card["frame_count"]),
+            *_codec(config),
+            "-movflags",
+            "+faststart",
+            str(directory / card["edit_file"]),
+        ],
+        timeout=config["timeout_seconds"],
+    )
+    (directory / "end-card-canvas.png").unlink()
+
+
 def _concat(directory, work, timeline, config):
     listing = directory / "concat.txt"
+    clips = list(timeline["scenes"])
+    if timeline.get("end_card"):
+        clips.append(timeline["end_card"])
     listing.write_text(
-        "".join(f"file '{scene['edit_file']}'\n" for scene in timeline["scenes"]),
+        "".join(f"file '{scene['edit_file']}'\n" for scene in clips),
         encoding="utf-8",
     )
     clean = work / "clean.mp4"
@@ -292,7 +333,15 @@ def _final_mux(directory, clean, timeline, config):
     current = "[0:v]"
     if timeline.get("logo"):
         args.extend(["-i", str(directory / timeline["logo"]["overlay_file"])])
-        filters.append(f"{current}[2:v]overlay=0:0:eof_action=repeat:format=auto[logo]")
+        # Exclude the end card from project-level watermarking.
+        gate = (
+            f":enable='lt(n,{timeline['end_card']['start_frame']})'"
+            if timeline.get("end_card")
+            else ""
+        )
+        filters.append(
+            f"{current}[2:v]overlay=0:0:eof_action=repeat:format=auto{gate}[logo]"
+        )
         current = "[logo]"
     if timeline["options"]["burn_subtitles"] and timeline["subtitles"]:
         filters.append(f"{current}ass=subtitles.ass[subtitled]")
@@ -416,6 +465,9 @@ def build_final_package(
         ass(timeline["subtitles"]), encoding="utf-8"
     )
     heartbeat()
+    if timeline.get("end_card"):
+        _render_end_card(directory, timeline, source_keys, storage, config)
+        heartbeat()
     clean = _concat(directory, work, timeline, config)
     raw = _mix_audio(directory, work, timeline, config)
     heartbeat()

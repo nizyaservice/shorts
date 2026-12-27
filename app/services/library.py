@@ -2,6 +2,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.db import BrandProfile, Character, CharacterReference, UserProfile
+from app.services.branding import end_card
 
 
 def ensure_library(session: Session, owner: int) -> UserProfile:
@@ -63,7 +64,7 @@ def library_context(session: Session, owner: int) -> dict:
         "image_instructions",
         "appearance_constraints",
     )
-    return {
+    result = {
         "brand": {
             key: getattr(brand, key)
             for key in (
@@ -87,6 +88,13 @@ def library_context(session: Session, owner: int) -> dict:
             for character in characters
         ],
     }
+
+    card = end_card(session, owner)
+    result["brand"]["end_card"] = card
+    result["brand"]["max_story_seconds"] = 60 - (
+        card["duration_seconds"] if card else 0
+    )
+    return result
 
 
 class Library:

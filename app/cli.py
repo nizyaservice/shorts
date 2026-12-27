@@ -85,6 +85,12 @@ def main():
     remember.add_argument("--revision")
     for action in ("memory-confirm", "memory-disable"):
         commands.add_parser(action).add_argument("id")
+    commands.add_parser("brand-name").add_argument("name")
+    card = commands.add_parser("end-card")
+    card.add_argument("file", type=Path)
+    card.add_argument("--seconds", type=int, default=2)
+    commands.add_parser("end-card-off")
+    commands.add_parser("brand-confirm").add_argument("id")
     commands.add_parser("select").add_argument("id")
     for name in ("chat", "idea"):
         commands.add_parser(name).add_argument("text")
@@ -225,6 +231,18 @@ def main():
                 result = studio.memory.confirm(owner, args.id)
             case "memory-disable":
                 result = studio.memory.disable(owner, args.id)
+            case "brand-name":
+                result = studio.branding.rename(owner, args.name)
+            case "end-card":
+                if args.file.stat().st_size > MAX_REFERENCE_BYTES:
+                    raise WorkflowError("Файл должен быть не более 10 МБ.")
+                result = studio.branding.upload(
+                    owner, args.file.read_bytes(), args.seconds
+                )
+            case "end-card-off":
+                result = studio.branding.remove(owner)
+            case "brand-confirm":
+                result = studio.branding.confirm(owner, args.id)
             case "library":
                 result = library.get(owner)
             case "reference":

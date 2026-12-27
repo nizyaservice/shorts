@@ -44,6 +44,10 @@ HELP = """Nizya Studio — режиссёрский чат.
 /history — история версий и правок
 /stop, /resume — пауза и возобновление
 /library — паспорта персонажей
+/brand — название бренда и финальная заставка
+/brand_name Название — предложить название для всех проектов
+/endcard 2 — подпись к фото или файлу с заставкой на 2 секунды
+/endcard_off — предложить отключение заставки
 /remember ТЕКСТ — предложить правило для будущих проектов
 /memory — замечания, подтверждение и отключение
 /remember_from ID ТЕКСТ — обобщить согласованную правку
@@ -379,7 +383,8 @@ def make_router(settings, studio, library):
 
     @router.message(Command("start", "help"))
     async def help_command(message: Message):
-        await message.answer(HELP)
+        data = await asyncio.to_thread(library.get, message.from_user.id)
+        await message.answer(HELP.replace("Nizya Studio", data["brand"]["name"], 1))
 
     @router.message(Command("new"))
     async def new(message: Message, command: CommandObject):
@@ -535,6 +540,51 @@ def make_router(settings, studio, library):
             await show_note(message, note)
         if page * 7 < len(notes):
             await message.answer(f"Далее /memory {page + 1}")
+
+    async def brand_review(message, change):
+        if change["kind"] == "name":
+            title = f"Установить название бренда «{change['name']}» для всех проектов?"
+        elif change["duration_seconds"]:
+            title = f"Добавлять этот кадр на {change['duration_seconds']} с в конец каждого нового монтажа всех проектов? Изображение войдёт целиком, соотношение сторон сохранится."
+        else:
+            title = "Отключить финальную заставку для всех новых монтажей?"
+        await message.reply(
+            title,
+            reply_markup=markup(
+                [button("Подтвердить для всех проектов", f"brandok:{change['id']}")]
+            ),
+        )
+
+    @router.message(Command("brand"))
+    async def brand_info(message: Message):
+        owner = message.from_user.id
+        data = await asyncio.to_thread(library.get, owner)
+        brand = data["brand"]
+        await message.answer(
+            f"Бренд: {brand['name']}\nДля сюжета доступно {brand['max_story_seconds']} с.\n/brand_name Название — изменить бренд. Пришлите файл с подписью /endcard 2 для заставки. Отключение: /endcard_off"
+        )
+        if card := brand["end_card"]:
+            data = await asyncio.to_thread(studio.branding.image, owner, card["id"])
+            await message.answer_document(
+                BufferedInputFile(data, filename="end-card.png"),
+                caption=f"Заставка · {card['duration_seconds']} с",
+            )
+
+    @router.message(F.text, Command("brand_name", "endcard_off", "endcard"))
+    async def brand_setting(message: Message, command: CommandObject):
+        owner = message.from_user.id
+        if command.command == "endcard":
+            await message.answer(
+                "Прикрепите готовое изображение Низи с логотипом и добавьте подпись /endcard 2 (1–5 с)."
+            )
+            return
+        if command.command == "brand_name":
+            change = await asyncio.to_thread(
+                studio.branding.rename, owner, command.args or ""
+            )
+        else:
+            change = await asyncio.to_thread(studio.branding.remove, owner)
+        await brand_review(message, change)
 
     @router.message(Command("library"))
     async def show_library(message: Message):
@@ -758,6 +808,29 @@ def make_router(settings, studio, library):
     @router.message(F.photo | F.document | F.audio)
     async def reference(message: Message, bot: Bot):
         raw_caption = (message.caption or "").split(maxsplit=1)
+        if raw_caption and raw_caption[0] == "/endcard":
+            args = raw_caption[1] if len(raw_caption) > 1 else "2"
+            if args not in {"1", "2", "3", "4", "5"}:
+                raise WorkflowError(
+                    "Подпись к изображению: /endcard 2 (от 1 до 5 секунд)."
+                )
+            file = message.document or (message.photo[-1] if message.photo else None)
+            if (
+                not file
+                or file.file_size is None
+                or file.file_size > MAX_REFERENCE_BYTES
+            ):
+                raise WorkflowError("Выберите изображение до 10 МБ.")
+            target = BytesIO()
+            await bot.download(file.file_id, destination=target)
+            change = await asyncio.to_thread(
+                studio.branding.upload,
+                message.from_user.id,
+                target.getvalue(),
+                int(args),
+            )
+            await brand_review(message, change)
+            return
         if raw_caption and raw_caption[0] in {"/music", "/sfx", "/logo"}:
             owner = message.from_user.id
             project = await asyncio.to_thread(studio.get_project_status, owner)
@@ -1033,6 +1106,15 @@ def make_router(settings, studio, library):
                     )
                     note = await asyncio.to_thread(change, owner, pid)
                 await show_note(message, note)
+            elif action == "brandok" and len(parts) == 2:
+                change = await asyncio.to_thread(studio.branding.confirm, owner, pid)
+                await message.answer(
+                    f"Название бренда утверждено: {change['name']}."
+                    if change["kind"] == "name"
+                    else f"Заставка включена для новых монтажей: {change['duration_seconds']} с."
+                    if change["duration_seconds"]
+                    else "Заставка отключена для новых монтажей."
+                )
             elif action == "ref" and len(parts) == 2:
                 await asyncio.to_thread(library.approve_reference, owner, pid)
                 await message.answer("Референс утверждён в библиотеке.")

@@ -12,12 +12,16 @@ from app.models.db import (
     AssetApproval,
     AssetDependency,
     AssetVersion,
+    BrandChange,
+    BrandProfile,
     GenerationJob,
+    Project,
     ProjectMedia,
     Render,
 )
 from app.models.render import RenderRequest, RenderView
 from app.rendering.final import build_final_package
+from app.services.branding import check_length, end_card
 from app.services.budget import lock_budget, settle_job
 from app.workflow.engine import Conflict, NotFound, WorkflowError, transition
 from app.workflow.media import (
@@ -257,11 +261,26 @@ class Renders:
             warnings.append("Фоновая музыка не загружена в проект.")
         if request.logo_enabled and logo is None:
             warnings.append("Логотип не загружен в проект.")
+        card = end_card(session, project.owner_id)
+        check_length(total, card)
+        if card:
+            card.update(
+                start_frame=start_frame,
+                start_seconds=total,
+                frame_count=card["duration_seconds"] * 24,
+            )
+            start_frame += card["frame_count"]
+            total = start_frame / 24
+            warnings.append(
+                f"В конце будет фирменная заставка {card['duration_seconds']} с."
+            )
         if total < 45:
             warnings.append("Хронометраж короче целевого диапазона 45–60 секунд.")
         timeline = {
             "project_id": project.id,
             "title": project.title,
+            "brand_name": session.get(BrandProfile, project.owner_id).name,
+            "end_card": card,
             "storyboard_version": board.version,
             "animatic_version_id": animatic.id,
             "fps": 24,
@@ -373,6 +392,12 @@ class Renders:
                     .limit(1)
                 )
             ),
+            end_card_id=timeline["end_card"]["id"]
+            if timeline.get("end_card")
+            else None,
+            end_card_seconds=timeline["end_card"]["duration_seconds"]
+            if timeline.get("end_card")
+            else 0,
             warnings=timeline["warnings"],
             music_id=timeline["music"]["media_id"] if timeline["music"] else None,
             logo_id=timeline["logo"]["media_id"] if timeline["logo"] else None,
@@ -424,6 +449,18 @@ class Renders:
                 if asset is None or asset.project_id != job.project_id:
                     raise NotFound("Исходный материал не найден.")
                 sources[identifier] = version.storage_key
+            if card := timeline.get("end_card"):
+                project = session.get(Project, job.project_id)
+                record = session.get(BrandChange, card["id"])
+                if (
+                    not record
+                    or record.owner_id != project.owner_id
+                    or record.kind != "endcard"
+                    or not record.confirmed_at
+                    or not record.storage_key
+                ):
+                    raise NotFound("Конечная заставка недоступна.")
+                sources[record.id] = record.storage_key
             attachments = [
                 item["media_id"]
                 for item in [
