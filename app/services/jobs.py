@@ -109,7 +109,11 @@ class Jobs:
                 raise Conflict("Запрос ещё выполняется.")
             if job.status not in {"unknown", "running"}:
                 raise Conflict("Запрос не требует reconciliation.")
-            if job.provider == "kling":
+            if job.provider == "kling" or (
+                job.provider == "fal"
+                and job.external_request_id
+                and not checked_provider
+            ):
                 job.status = "polling"
                 job.next_run_at = datetime.now(UTC)
                 job.poll_attempts = 0
@@ -123,7 +127,9 @@ class Jobs:
                 job.lease_token = job.lease_until = None
             else:
                 raise WorkflowError(
-                    "Подтвердите проверку результата и расходов у провайдера."
+                    "У fal.ai отсутствует request_id. Проверьте историю запросов и расходы в кабинете, затем подтвердите проверку."
+                    if job.provider == "fal"
+                    else "Подтвердите проверку результата и расходов у провайдера."
                 )
             return self.studio.frames._job_view(session, job)
 
@@ -145,7 +151,9 @@ class Jobs:
                 if not self._expired(job):
                     continue
                 job.lease_token = job.lease_until = None
-                if job.provider == "kling":
+                if job.provider == "kling" or (
+                    job.provider == "fal" and job.external_request_id
+                ):
                     job.status = "polling"
                     job.next_run_at = datetime.now(UTC)
                 elif (

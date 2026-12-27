@@ -21,6 +21,7 @@ class FrameRequest(Schema):
 
 
 class JobView(Schema):
+    video_settings: dict | None = None
     id: str
     project_id: str
     scene_number: int
@@ -113,9 +114,13 @@ class AudioRequest(Schema):
 
 
 class VideoRequest(Schema):
-    provider: Literal["mock", "kling"] | None = None
+    provider: Literal["mock", "fal"] | None = None
     instruction: str = Field(default="", max_length=2000)
     use_end_frame: bool = False
+    duration: int | None = Field(default=None, ge=3, le=15)
+    generate_audio: bool | None = None
+    negative_prompt: str | None = Field(default=None, max_length=2500)
+    cfg_scale: float | None = Field(default=None, ge=0, le=1)
 
 
 class AssetView(Schema):

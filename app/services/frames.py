@@ -101,13 +101,33 @@ class Frames:
         )
         return JobView(
             id=job.id,
+            video_settings={
+                k: job.parameters[k]
+                for k in (
+                    "duration",
+                    "generate_audio",
+                    "negative_prompt",
+                    "cfg_scale",
+                    "use_end_frame",
+                )
+                if k in job.parameters
+            }
+            if job.provider == "fal"
+            else None,
             scene_number=scene.number,
             asset_kind=session.get(Asset, job.asset_id).kind,
             version_id=version_id,
             **{
                 key: getattr(job, key)
                 for key in JobView.model_fields
-                if key not in {"scene_number", "asset_kind", "version_id", "id"}
+                if key
+                not in {
+                    "scene_number",
+                    "asset_kind",
+                    "version_id",
+                    "id",
+                    "video_settings",
+                }
             },
         )
 

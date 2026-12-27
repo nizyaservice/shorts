@@ -47,29 +47,12 @@ def test_elevenlabs_documented_timestamps(monkeypatch):
     assert result.usage["character_cost"] == "6"
 
 
-def test_kling_documented_submission_and_reconciliation(monkeypatch):
+def test_legacy_kling_status_and_download_only(monkeypatch):
     requests = []
 
     def respond(request):
         requests.append(request)
-        if request.method == "POST":
-            assert request.url.path == "/image-to-video/kling-2.6"
-            assert request.headers["authorization"] == "Bearer fake"
-            payload = json.loads(request.content)
-            assert payload["options"]["external_task_id"] == "local-id"
-            assert payload["contents"][1] == {
-                "type": "first_frame",
-                "url": base64.b64encode(b"first").decode(),
-            }
-            assert payload["contents"][2]["type"] == "last_frame"
-            assert payload["settings"] == {
-                "audio": "off",
-                "duration": 5,
-                "resolution": "1080p",
-            }
-            return httpx.Response(
-                200, json={"code": 0, "data": {"id": "task-id", "status": "submitted"}}
-            )
+        assert request.method == "GET"
         if request.url.path == "/tasks":
             assert request.url.params["external_task_ids"] == "local-id"
             return httpx.Response(
@@ -103,18 +86,9 @@ def test_kling_documented_submission_and_reconciliation(monkeypatch):
 
     mock_client(monkeypatch, "app.providers.media.kling.httpx.Client", respond)
     provider = KlingProvider("fake", 30)
-    task = provider.submit(
-        "kling-2.6",
-        "prompt",
-        b"first",
-        b"last",
-        {"duration": 5, "resolution": "1080p"},
-        "local-id",
-    )
-    assert task.task_id == "task-id"
     result = provider.poll(None, "local-id")
     assert result.actual_cents == 25 and result.status == "succeeded"
     assert provider.download(result.result_url) == b"video-data"
     with pytest.raises(MediaProviderError):
         provider.download("http://127.0.0.1/secret")
-    assert len(requests) == 3
+    assert len(requests) == 2

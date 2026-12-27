@@ -23,7 +23,8 @@ from app.models.media import (
 )
 from app.providers.media.base import MediaProviderError
 from app.providers.media.elevenlabs import ElevenLabsProvider
-from app.providers.media.kling import SUPPORTED_MODELS, KlingProvider
+from app.providers.media.fal import FalVideoProvider, video_config
+from app.providers.media.kling import KlingProvider
 from app.providers.media.mock import MockAudioProvider, MockVideoProvider
 from app.rendering.ffmpeg import probe, render_animatic
 from app.services.budget import check_budget, lock_budget, reserve_job, settle_job
@@ -51,14 +52,20 @@ class Production:
                 settings.media_timeout_seconds,
             )
         )
-        self.video_factory = lambda provider: (
-            MockVideoProvider()
-            if provider == "mock"
-            else KlingProvider(
-                settings.kling_api_key.get_secret_value(),
-                settings.media_timeout_seconds,
+
+    def video_factory(self, provider):
+        if provider == "mock":
+            return MockVideoProvider()
+        if provider == "fal":
+            key = self.settings.fal_key.get_secret_value().strip()
+            if key:
+                return FalVideoProvider(key, self.settings.media_timeout_seconds)
+        if provider == "kling" and self.settings.kling_api_key.get_secret_value():
+            return KlingProvider(
+                self.settings.kling_api_key.get_secret_value(),
+                self.settings.media_timeout_seconds,
             )
-        )
+        raise MediaProviderError("Нет ключа для видеопровайдера.", uncertain=False)
 
     def _project(self, session, owner, project_id, action=None):
         project = self.studio._project(session, owner, project_id)
@@ -150,33 +157,23 @@ class Production:
             cents,
         )
 
-    def _video_config(self, provider, target, use_end):
-        settings = self.settings
+    def _video_config(self, provider, target, request):
+        if provider == "fal":
+            return video_config(self.settings, target, request)
+        if provider != "mock":
+            raise WorkflowError(
+                "Прямой API Kling отключён. Отмените старую заявку и подготовьте новую через fal.ai."
+            )
+        if request.model_dump(
+            exclude_none=True, exclude={"provider", "instruction", "use_end_frame"}
+        ):
+            raise WorkflowError("Параметры модели доступны только для fal.ai.")
         if target > 10:
             raise WorkflowError(
-                "Сцена дольше 10 секунд. Сократите реплики или измените сценарий перед генерацией видео."
+                "Сцена дольше 10 секунд. Сократите реплики для mock-видео."
             )
         duration = 5 if target <= 5 else 10
-        if provider == "mock":
-            return "mock-clip", {"duration": duration, "resolution": "360x640"}, 0
-        if not (
-            settings.kling_api_key.get_secret_value()
-            and settings.kling_model in SUPPORTED_MODELS
-            and settings.kling_estimate_cents_per_second > 0
-        ):
-            raise WorkflowError(
-                "Настройте ключ, поддерживаемую модель Kling и оценку за секунду."
-            )
-        if use_end and settings.kling_resolution != "1080p":
-            raise WorkflowError(
-                "Для начального и конечного кадра задайте KLING_RESOLUTION=1080p и соответствующий тариф."
-            )
-        resolution = settings.kling_resolution
-        return (
-            settings.kling_model,
-            {"duration": duration, "resolution": resolution},
-            duration * settings.kling_estimate_cents_per_second,
-        )
+        return "mock-clip", {"duration": duration, "resolution": "360x640"}, 0
 
     def prepare_audio(self, owner, project_id=None, number=None, request=None):
         request = request or AudioRequest()
@@ -355,9 +352,7 @@ class Production:
                         f"Утвердите требуемые кадры сцены {scene.number}."
                     )
                 target = timings[scene.number]
-                model, params, cents = self._video_config(
-                    provider, target, request.use_end_frame
-                )
+                model, params, cents = self._video_config(provider, target, request)
                 params.update(
                     {
                         "first_frame_id": first.id,
@@ -369,7 +364,7 @@ class Production:
                 prompt = f"{scene.video_prompt}\nДействие: {scene.action}\nКамера: {scene.camera}\nСохраняй внешность персонажей, вертикальную композицию. {request.instruction}".strip()
                 if len(prompt) > 2500:
                     raise WorkflowError(
-                        "Промпт Kling должен быть не длиннее 2500 символов."
+                        "Промпт видео должен быть не длиннее 2500 символов."
                     )
                 source = self.studio.frames._scene(session, project, scene.number)
                 asset = self._asset(session, project, scene.scene_id, "video")
@@ -472,17 +467,32 @@ class Production:
             )
             if current_timing != job.parameters["target_duration"]:
                 raise Conflict("Хронометраж изменился. Подготовьте новый запрос.")
+            # Keep approved creative settings frozen even if worker defaults change.
+            request = VideoRequest(
+                use_end_frame=bool(job.parameters.get("last_frame_id")),
+                **{
+                    name: job.parameters[name]
+                    for name in (
+                        "duration",
+                        "negative_prompt",
+                        "cfg_scale",
+                        "generate_audio",
+                    )
+                    if name in job.parameters and job.provider == "fal"
+                },
+            )
             model, params, cents = self._video_config(
-                job.provider, current_timing, bool(job.parameters.get("last_frame_id"))
+                job.provider, current_timing, request
             )
             if (
-                job.model,
-                job.estimate_cents,
-                job.parameters["duration"],
-                job.parameters["resolution"],
-            ) != (model, cents, params["duration"], params["resolution"]):
+                job.model != model
+                or job.estimate_cents != cents
+                or any(
+                    job.parameters.get(key) != value for key, value in params.items()
+                )
+            ):
                 raise Conflict(
-                    "Конфигурация Kling изменилась. Подготовьте новый запрос."
+                    "Конфигурация видео изменилась. Подготовьте новый запрос."
                 )
         if job.provider not in {"mock", "local"}:
             pending = session.scalar(
@@ -677,6 +687,12 @@ class Production:
             current = self.studio.frames._job(session, owner, job.id)
             if current.lease_token != job.lease_token:
                 return self.studio.frames._job_view(session, current)
+            if (
+                current.provider == "fal"
+                and current.cancel_requested
+                and status == "failed"
+            ):
+                status = "cancelled"
             current.status = status
             current.external_request_id = external_id or current.external_request_id
             current.error = error
@@ -691,6 +707,30 @@ class Production:
                 current.finished_at = datetime.now(UTC)
             settle_job(session, current, actual, usage)
             return self.studio.frames._job_view(session, current)
+
+    def _before_fal_submit(self, owner, job):
+        """CDN transfers may be slow. Recheck the lease and inputs before spending."""
+        with self.sessions.begin() as session:
+            lock_budget(session)
+            current = self.studio.frames._job(session, owner, job.id)
+            if (
+                current.status != "running"
+                or job.lease_token != current.lease_token
+                or current.cancel_requested
+                or self.studio.jobs._expired(current)
+            ):
+                raise MediaProviderError(
+                    "Задание остановлено до отправки в fal.ai.", uncertain=False
+                )
+            try:
+                project = self.studio._project(session, owner, current.project_id)
+                self._validate_claim(
+                    session, project, current, session.get(Asset, current.asset_id)
+                )
+                reserve_job(session, self.settings, current, "video")
+            except WorkflowError as exc:
+                raise MediaProviderError(str(exc), uncertain=False) from None
+            current.lease_until = datetime.now(UTC) + timedelta(minutes=15)
 
     def execute(self, owner, job_id):
         job = self._claim(owner, job_id)
@@ -762,15 +802,21 @@ class Production:
                 details = probe(data, "mp4", "video")
                 details["target_duration"] = job.parameters["target_duration"]
                 return self._finish(owner, job, data, "mp4", details, actual=0)
+            if job.provider != "fal":
+                raise MediaProviderError("Провайдер отключён.", uncertain=False)
             task = provider.submit(
-                job.model, job.prompt, first, last, job.parameters, job.id
+                job.model,
+                job.prompt,
+                first,
+                last,
+                job.parameters,
+                job.id,
+                before_submit=lambda: self._before_fal_submit(owner, job),
             )
             return self._update(owner, job, "polling", external_id=task.task_id)
         except MediaProviderError as exc:
             status = (
-                "polling"
-                if job.provider == "kling" and exc.uncertain
-                else "unknown"
+                "unknown"
                 if exc.uncertain and job.provider not in {"local", "mock"}
                 else "failed"
             )
@@ -779,16 +825,11 @@ class Production:
                 job,
                 status,
                 error=str(exc),
-                external_id=exc.request_id if job.provider != "kling" else None,
+                external_id=exc.request_id if job.provider == "elevenlabs" else None,
+                actual=0 if job.provider == "fal" and not exc.uncertain else None,
             )
         except Exception:  # noqa: BLE001 - a paid submission may have succeeded before local failure
-            status = (
-                "polling"
-                if job.provider == "kling"
-                else "unknown"
-                if job.provider == "elevenlabs"
-                else "failed"
-            )
+            status = "unknown" if job.provider in {"elevenlabs", "fal"} else "failed"
             return self._update(
                 owner, job, status, error="Ошибка обработки медиаматериала."
             )
@@ -799,17 +840,29 @@ class Production:
             return self.studio.frames.get_job(owner, job_id)
         task = None
         try:
-            if (
-                job.provider != "kling"
-                or not self.settings.kling_api_key.get_secret_value()
-            ):
-                raise MediaProviderError("Для проверки задачи требуется ключ Kling.")
             provider = self.video_factory(job.provider)
+            if job.provider == "fal" and job.cancel_requested:
+                # A cancellation signal may race completion. Always check final status.
+                try:
+                    provider.cancel(job.external_request_id)
+                except MediaProviderError:
+                    pass
             task = provider.poll(job.external_request_id, job.id)
             if task.status == "succeeded" and task.result_url:
                 data = provider.download(task.result_url)
                 details = probe(data, "mp4", "video")
                 details["target_duration"] = job.parameters["target_duration"]
+                if (
+                    job.provider == "fal"
+                    and details["duration_seconds"] + 0.05 < details["target_duration"]
+                ):
+                    return self._update(
+                        owner,
+                        job,
+                        "failed",
+                        error="fal.ai: видео короче согласованной сцены. Проверьте результат у провайдера.",
+                        external_id=task.task_id,
+                    )
                 return self._finish(
                     owner,
                     job,
@@ -820,13 +873,17 @@ class Production:
                     task.actual_cents,
                     task.usage,
                 )
-            if task.status == "failed":
+            if task.status in {"failed", "cancelled"}:
                 return self._update(
                     owner,
                     job,
-                    "failed",
+                    "cancelled"
+                    if job.cancel_requested or task.status == "cancelled"
+                    else "failed",
                     external_id=task.task_id,
-                    error="Kling завершил генерацию с ошибкой.",
+                    error=None
+                    if job.cancel_requested
+                    else "Видеопровайдер завершил генерацию с ошибкой.",
                     actual=task.actual_cents,
                     usage=task.usage,
                 )
@@ -842,11 +899,11 @@ class Production:
                 external_id=task.task_id,
                 error=None
                 if status == "polling"
-                else "Истёк лимит проверок статуса Kling.",
+                else "Истёк лимит проверок статуса видео.",
                 actual=task.actual_cents,
                 usage=task.usage,
             )
-        except Exception:  # noqa: BLE001 - retry only status/download, never the paid POST
+        except Exception as exc:  # noqa: BLE001 - only retry status/download
             status = (
                 "polling"
                 if job.poll_attempts < self.settings.worker_max_poll_attempts
@@ -859,7 +916,9 @@ class Production:
                 external_id=task.task_id if task else None,
                 actual=task.actual_cents if task else None,
                 usage=task.usage if task else None,
-                error="Не удалось проверить или скачать результат Kling.",
+                error=str(exc)
+                if isinstance(exc, MediaProviderError)
+                else "Не удалось проверить или скачать результат видео.",
             )
 
     def _version(self, session, owner, version_id):

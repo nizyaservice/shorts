@@ -39,11 +39,11 @@ nano .env
 | Кадры OpenAI | IMAGE_PROVIDER=openai, тот же OPENAI_API_KEY | OPENAI_IMAGE_MODEL=gpt-image-2.5-flare, OPENAI_IMAGE_SIZE=1024x1536, OPENAI_IMAGE_QUALITY=medium, OPENAI_IMAGE_ESTIMATE_CENTS > 0. Размер 2:3. Проверьте композицию под 9:16. При наличии референсов применяется images.edit. |
 | Кадры Gemini | IMAGE_PROVIDER=gemini, GEMINI_API_KEY из [Google AI Studio](https://aistudio.google.com/apikey) | GEMINI_IMAGE_MODEL=gemini-3.1-flash-image, GEMINI_IMAGE_SIZE=1K, GEMINI_IMAGE_ESTIMATE_CENTS > 0. Проверяйте поддержку Interactions API с изображениями и доступность модели. |
 | Реплики | AUDIO_PROVIDER=elevenlabs, ELEVENLABS_API_KEY из кабинета ElevenLabs с правом Text to Speech | ELEVENLABS_MODEL=eleven_multilingual_v2, ELEVENLABS_ESTIMATE_CENTS_PER_1000_CHARS > 0. ID голосов задаются отдельно через /voice_set. |
-| Видео | VIDEO_PROVIDER=kling, KLING_API_KEY из кабинета API Kling | KLING_MODEL=kling-3.0 или kling-2.6. KLING_RESOLUTION=1080p для двух кадров. KLING_ESTIMATE_CENTS_PER_SECOND > 0. Адаптер передаёт значение как Bearer без префикса в переменной. Уточните совместимость авторизации и региона api-singapore.klingai.com. Если выданы только Access Key и Secret Key, текущий адаптер не формирует из них токен и не обновляет его. |
+| Видео | VIDEO_PROVIDER=fal, FAL_KEY из [fal.ai](https://fal.ai/dashboard/keys) | FAL_VIDEO_MODEL=fal-ai/kling-video/v3/pro/image-to-video. [Выбор модели, тарифы и восстановление](fal-video.md). |
 
 Проверьте доступность и цены в своих кабинетах. Используйте ключи с доступом к нужным операциям. Не передавайте ключи в Telegram или в память режиссёра. Подключённый OpenAI-агент может выполнить несколько оплачиваемых вызовов на одно сообщение, включая распознавание намерения. Отдельная кнопка перед каждым текстовым вызовом отсутствует. Явный выбор провайдера в /frame_gen переопределяет IMAGE_PROVIDER. Для полностью бесплатного теста держите ключи отключёнными и оценки нулевыми.
 
-**Официальные справочники** — [OpenAI, текст](https://developers.openai.com/api/docs/models/gpt-5.4-mini), [OpenAI, изображения](https://developers.openai.com/api/docs/guides/image-generation), [Gemini](https://ai.google.dev/gemini-api/docs/image-generation), [ElevenLabs](https://elevenlabs.io/docs/api-reference/text-to-speech/convert-with-timestamps), [Kling](https://kling.ai/document-api/api/get-started/authentication).
+**Официальные справочники** — [OpenAI, текст](https://developers.openai.com/api/docs/models/gpt-5.4-mini), [OpenAI, изображения](https://developers.openai.com/api/docs/guides/image-generation), [Gemini](https://ai.google.dev/gemini-api/docs/image-generation), [ElevenLabs](https://elevenlabs.io/docs/api-reference/text-to-speech/convert-with-timestamps), [fal.ai](https://fal.ai/docs/documentation/model-apis/inference/queue).
 
 ## 4. Оценки расходов и ограничения
 
@@ -52,7 +52,7 @@ nano .env
 - OPENAI_TEXT_ESTIMATE_CENTS — один текстовый запрос, включая входной контекст и выходные токены.
 - OPENAI_IMAGE_ESTIMATE_CENTS и GEMINI_IMAGE_ESTIMATE_CENTS — один вариант изображения с учётом входных референсов и редактирования. Два варианта расходуют две оценки.
 - ELEVENLABS_ESTIMATE_CENTS_PER_1000_CHARS — 1000 символов. Расчёт для каждой реплики округляется вверх.
-- KLING_ESTIMATE_CENTS_PER_SECOND — секунда оплачиваемого видео. При 12 сценах по 4 секунды и 12 запросах по 5 секунд заложите 60 оплачиваемых секунд, даже если итоговый монтаж займёт 48 секунд. Повторные версии учитывайте отдельно.
+- FAL_VIDEO_ESTIMATE_CENTS_PER_SECOND — целые центы за секунду без звука. FAL_VIDEO_AUDIO_ESTIMATE_CENTS_PER_SECOND — весь тариф со звуком. Для v3 сцены 4 секунды оплачиваются как 4 секунды, для v2.6 — как 5 секунд.
 
 Пример **самостоятельно выбранных** ограничений для пробного проекта и всей установки за календарный месяц UTC. Замените значения своим бюджетом. Если строки в .env начинаются с #, уберите # для активации. У изображений действуют и общие, и собственные лимиты.
 
@@ -88,7 +88,8 @@ curl -fsS http://127.0.0.1:8000/health
 sudo docker compose exec -T api python - <<'PY'
 from app.config.settings import Settings
 from app.providers.images.factory import image_config
-from app.providers.media.kling import SUPPORTED_MODELS
+from app.providers.media.fal import video_config
+from app.models.media import VideoRequest
 
 s = Settings()
 def check(condition, message):
@@ -107,9 +108,10 @@ if s.image_provider != "mock":
 if s.audio_provider == "elevenlabs":
     check(s.elevenlabs_api_key.get_secret_value() and s.elevenlabs_model.strip()
           and s.elevenlabs_estimate_cents_per_1000_chars, "Check ElevenLabs settings")
-if s.video_provider == "kling":
-    check(s.kling_api_key.get_secret_value() and s.kling_model in SUPPORTED_MODELS
-          and s.kling_estimate_cents_per_second, "Check Kling settings")
+if s.video_provider == "fal":
+    video_config(s, 4, VideoRequest())
+elif s.video_provider == "kling":
+    raise SystemExit("Migrate VIDEO_PROVIDER to fal or mock")
 print("Local settings OK (agent, images, audio, video):", *modes)
 PY
 ```

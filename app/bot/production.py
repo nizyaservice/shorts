@@ -11,6 +11,33 @@ def _markup(rows):
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
+def video_options(options):
+    """Parse compact Telegram options or an explicit per-scene JSON request."""
+    from app.models.media import VideoRequest
+
+    if options and options[0].startswith("{"):
+        return VideoRequest.model_validate_json(" ".join(options))
+    if len(set(options)) != len(options) or any(
+        option not in {"end", "audio", "silent", "mock", "fal"}
+        and not option.isdecimal()
+        for option in options
+    ):
+        raise ValueError
+    durations = [int(value) for value in options if value.isdecimal()]
+    providers = [value for value in options if value in {"mock", "fal"}]
+    if len(durations) > 1 or len(providers) > 1 or {"audio", "silent"} <= set(options):
+        raise ValueError
+    audio = None
+    if "audio" in options or "silent" in options:
+        audio = "audio" in options
+    return VideoRequest(
+        use_end_frame="end" in options,
+        provider=next(iter(providers), None),
+        duration=next(iter(durations), None),
+        generate_audio=audio,
+    )
+
+
 async def send_production(message, status):
     pid = status.project_id
     rows = []

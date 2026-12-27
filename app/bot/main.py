@@ -14,7 +14,7 @@ from aiogram.types.input_file import BufferedInputFile
 from pydantic import ValidationError
 
 from app.bot.memory import show_note
-from app.bot.production import send_media, send_production
+from app.bot.production import send_media, send_production, video_options
 from app.bot.renders import send_inputs, send_render, send_render_file, send_render_list
 from app.config.logging import configure_events
 from app.config.logging import event as log_event
@@ -24,7 +24,6 @@ from app.models.media import (
     FrameChatResult,
     FrameRequest,
     ProductionChatResult,
-    VideoRequest,
     VoiceRequest,
 )
 from app.models.render import RenderChatResult, RenderRequest
@@ -57,7 +56,7 @@ HELP = """Nizya Studio — режиссёрский чат.
 /production — озвучка, черновик, видеофрагменты
 /audio_gen [сцена] [реплика] — подготовить озвучку
 /animatic — подготовить черновой монтаж
-/video_gen [сцена] [end] — подготовить видеофрагмент
+/video_gen [сцена] [end] [fal|mock] [секунды] [audio|silent] — подготовить видеофрагмент
 /voice_set ПЕРСОНАЖ VOICE_ID ПОДТВЕРЖДАЮ — закрепить голос
 /jobs — постоянная очередь
 /job_reconcile ID [ПРОВЕРЕНО] — проверить неоднозначный запрос
@@ -202,6 +201,14 @@ async def send_jobs(message, jobs, *, allow_batch=False):
             )
     for job in jobs:
         label = f"Сцена {job.scene_number} · {job.asset_kind} · {job.provider} · {job.model} · {job.operation}\nID: {job.id}\nОценка: {job.estimate_cents / 100:.2f} USD · {job.status}"
+        if job.video_settings:
+            video = job.video_settings
+            label += f"\n{video['duration']} с · звук: {'да' if video['generate_audio'] else 'нет'} · конечный кадр: {'да' if video['use_end_frame'] else 'нет'}"
+            if "cfg_scale" in video:
+                label += f" · CFG {video['cfg_scale']}"
+            label += f"\nИсключить: {video['negative_prompt'][:300]}"
+        if job.external_request_id and job.provider == "fal":
+            label += f"\nfal request_id: {job.external_request_id}"
         if job.error:
             label += f"\n{job.error}"
         rows = []
@@ -214,8 +221,13 @@ async def send_jobs(message, jobs, *, allow_batch=False):
             )
         elif job.status in {"ready", "running", "polling"}:
             rows.append([button("Отменить", f"jcancel:{job.id}")])
-        elif job.status == "unknown" and job.provider == "kling":
-            rows.append([button("Проверить Kling", f"jreconcile:{job.id}")])
+        elif job.status == "unknown" and job.provider in {"fal", "kling"}:
+            if job.provider == "fal" and not job.external_request_id:
+                label += f"\nПроверьте расходы и историю fal.ai. После проверки: /job_reconcile {job.id} ПРОВЕРЕНО"
+            else:
+                rows.append(
+                    [button(f"Проверить {job.provider}", f"jreconcile:{job.id}")]
+                )
         elif job.version_id:
             prefix = (
                 "fshow"
@@ -621,7 +633,11 @@ def make_router(settings, studio, library):
     async def production_prepare(message: Message, command: CommandObject):
         owner = message.from_user.id
         try:
-            args = (command.args or "").split()
+            args = (
+                (command.args or "").split(maxsplit=1)
+                if command.command == "video_gen"
+                else (command.args or "").split()
+            )
             if command.command == "animatic":
                 jobs = [
                     await asyncio.to_thread(studio.production.prepare_animatic, owner)
@@ -643,11 +659,15 @@ def make_router(settings, studio, library):
                     owner,
                     None,
                     number,
-                    VideoRequest(use_end_frame=len(args) > 1 and args[1] == "end"),
+                    video_options(
+                        args[1:]
+                        if len(args) < 2 or args[1].startswith("{")
+                        else args[1].split()
+                    ),
                 )
         except (ValueError, ValidationError):
             await message.answer(
-                "/audio_gen [сцена] [реплика], /animatic, /video_gen [сцена] [end]"
+                "/audio_gen [сцена] [реплика], /animatic, /video_gen [сцена] [end] [fal|mock] [секунды] [audio|silent]"
             )
             return
         if not jobs:

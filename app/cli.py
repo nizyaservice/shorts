@@ -131,9 +131,15 @@ def main():
     audio.add_argument("--provider", choices=["mock", "elevenlabs"])
     video = commands.add_parser("video-prepare")
     video.add_argument("--scene", type=int)
-    video.add_argument("--provider", choices=["mock", "kling"])
+    video.add_argument("--provider", choices=["mock", "fal"])
     video.add_argument("--instruction", default="")
     video.add_argument("--end-frame", action="store_true")
+    video.add_argument("--duration", type=int)
+    video.add_argument("--cfg-scale", type=float)
+    video.add_argument("--negative-prompt")
+    video.add_argument(
+        "--generate-audio", action=argparse.BooleanOptionalAction, default=None
+    )
     voice = commands.add_parser("voice-set")
     voice.add_argument("character", choices=["nizya", "mozhna"])
     voice.add_argument("voice_id")
@@ -296,6 +302,10 @@ def main():
                         provider=args.provider,
                         instruction=args.instruction,
                         use_end_frame=args.end_frame,
+                        duration=args.duration,
+                        cfg_scale=args.cfg_scale,
+                        negative_prompt=args.negative_prompt,
+                        generate_audio=args.generate_audio,
                     ),
                 )
             case "jobs":

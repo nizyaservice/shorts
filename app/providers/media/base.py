@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -42,6 +43,8 @@ class VideoProvider(Protocol):
         last: bytes | None,
         parameters: dict,
         job_id: str,
+        *,
+        before_submit: Callable[[], None] | None = None,
     ) -> VideoTask: ...
     def poll(self, task_id: str | None, job_id: str) -> VideoTask: ...
     def download(self, url: str) -> bytes: ...

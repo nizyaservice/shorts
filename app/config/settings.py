@@ -38,11 +38,19 @@ class Settings(BaseSettings):
     elevenlabs_api_key: SecretStr = SecretStr("")
     elevenlabs_model: str = ""
     elevenlabs_estimate_cents_per_1000_chars: int = Field(default=0, ge=0)
-    video_provider: Literal["mock", "kling"] = "mock"
+    # "kling" is accepted in old environments only to let operators drain the queue.
+    video_provider: Literal["mock", "fal", "kling"] = "mock"
+    fal_key: SecretStr = SecretStr("")
+    fal_video_model: str = "fal-ai/kling-video/v3/pro/image-to-video"
+    fal_video_estimate_cents_per_second: int = Field(default=0, ge=0)
+    fal_video_audio_estimate_cents_per_second: int = Field(default=0, ge=0)
+    fal_video_generate_audio: bool = False
+    fal_video_cfg_scale: float = Field(default=0.5, ge=0, le=1)
+    fal_video_negative_prompt: str = Field(
+        default="blur, distort, and low quality", max_length=2500
+    )
+    # Read-only compatibility for tasks submitted before migration to fal.
     kling_api_key: SecretStr = SecretStr("")
-    kling_model: str = ""
-    kling_resolution: Literal["720p", "1080p"] = "1080p"
-    kling_estimate_cents_per_second: int = Field(default=0, ge=0)
     project_budget_cents: int | None = Field(default=None, ge=0)
     monthly_budget_cents: int | None = Field(default=None, ge=0)
     openai_text_estimate_cents: int = Field(default=0, ge=0)
